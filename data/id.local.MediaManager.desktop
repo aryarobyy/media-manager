@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Media Manager
+GenericName=Photo & Video Manager
+Comment=Browse, organize, and play your photos and videos.
+Exec=media-manager %f
+Icon=id.local.MediaManager
+Terminal=false
+Type=Application
+Categories=Graphics;Photography;Viewer;GTK;
+StartupNotify=true
+StartupWMClass=id.local.MediaManager
+Keywords=Photos;Videos;Albums;Tags;Gallery;

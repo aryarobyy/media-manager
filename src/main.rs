@@ -1,4 +1,5 @@
 mod db;
+mod fsops;
 mod grid;
 mod mpv;
 mod ops;
@@ -10,6 +11,9 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{mpsc, Arc},
+    time::Duration,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -20,6 +24,8 @@ type SourceRows = Vec<(glib::WeakRef<gtk::ListBoxRow>, Source)>;
 #[derive(Clone, PartialEq, Eq)]
 enum Source {
     Folder(PathBuf),
+    Month(scan::Month),
+    Empty,
     Album(String),
     Tag(String),
 }
@@ -28,25 +34,25 @@ impl Source {
     fn title(&self) -> String {
         match self {
             Self::Folder(path) => folder_name(path),
+            Self::Month(month) => month.title(),
+            Self::Empty => "Library".to_owned(),
             Self::Album(name) | Self::Tag(name) => name.clone(),
-        }
-    }
-
-    fn paths(&self, db: &db::Db) -> rusqlite::Result<Vec<PathBuf>> {
-        match self {
-            Self::Folder(dir) => Ok(scan::scan(dir, true).into_iter().map(|m| m.path).collect()),
-            Self::Album(name) => db.album_items(name),
-            Self::Tag(name) => db.tag_items(name),
         }
     }
 
     fn empty_status(&self) -> Status {
         match self {
-            Self::Folder(_) => Status {
+            Self::Folder(_) | Self::Empty => Status {
                 icon: "folder-symbolic",
                 title: "No media to show",
                 description: "Choose a folder containing photos or videos.",
                 action: Some(StatusAction::Open),
+            },
+            Self::Month(_) => Status {
+                icon: "x-office-calendar-symbolic",
+                title: "No media this month",
+                description: "Choose another month in the Timeline.",
+                action: None,
             },
             Self::Album(_) => Status {
                 icon: "folder-pictures-symbolic",
@@ -103,16 +109,13 @@ impl Status {
 }
 
 fn main() {
-    let start = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| glib::user_special_dir(glib::UserDirectory::Pictures))
-        .unwrap_or_else(glib::home_dir);
-    let start = if start.is_absolute() {
-        start
-    } else {
-        std::env::current_dir().expect("current media folder").join(start)
-    };
+    let start = std::env::args_os().nth(1).map(PathBuf::from).map(|path| {
+        if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir().expect("current media folder").join(path)
+        }
+    });
     let app = adw::Application::builder()
         .application_id("id.local.MediaManager")
         .build();
@@ -131,6 +134,7 @@ fn main() {
     });
     let library = Rc::new(glib::WeakRef::<adw::ApplicationWindow>::new());
     let playback = Rc::new(player::LibraryPlayer::default());
+    let opening = Rc::new(Cell::new(false));
     app.connect_activate(move |app| {
         if let Some(window) = library.upgrade() {
             if let Some(active) = app.active_window().filter(|active| active.is_visible()) {
@@ -138,22 +142,61 @@ fn main() {
                 return;
             }
             window.present();
-        } else {
-            build_ui(app, start.clone(), &library, playback.clone());
+        } else if !opening.replace(true) {
+            let (start, app, library, playback, opening) = (
+                start.clone(), app.clone(), library.clone(), playback.clone(), opening.clone(),
+            );
+            let hold = app.hold();
+            let _task = glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(open_library).await;
+                match result {
+                    Ok(Ok((db, reads, default))) => {
+                        build_ui(&app, start, default, &library, playback, db, reads);
+                    }
+                    Ok(Err(error)) => eprintln!("Could not open the library: {error}"),
+                    Err(_) => eprintln!("Could not open the library: worker failed"),
+                }
+                opening.set(false);
+                drop(hold);
+            });
         }
     });
     app.run_with_args(&[] as &[&str]);
 }
 
+fn open_library() -> rusqlite::Result<(db::Db, db::Db, Option<PathBuf>)> {
+    let db = db::Db::open_default()?;
+    if !db.folders_initialized()? {
+        let home = glib::home_dir();
+        let mut folders = Vec::<db::Folder>::new();
+        for directory in [glib::UserDirectory::Pictures, glib::UserDirectory::Videos] {
+            if let Some(path) = glib::user_special_dir(directory).filter(|path| path.is_dir()) {
+                if !folders.iter().any(|folder| folder.path == path) {
+                    let recursive = path.canonicalize().unwrap_or_else(|_| path.clone()) != home;
+                    folders.push(db::Folder { path, recursive });
+                }
+            }
+        }
+        if folders.is_empty() {
+            folders.push(db::Folder { path: home, recursive: false });
+        }
+        db.seed_folders(&folders)?;
+    }
+    let default = db.default_folder()?;
+    Ok((db, db::Db::connect_default()?, default))
+}
+
 fn build_ui(
     app: &adw::Application,
-    start: PathBuf,
+    start: Option<PathBuf>,
+    default: Option<PathBuf>,
     library: &Rc<glib::WeakRef<adw::ApplicationWindow>>,
     playback: Rc<player::LibraryPlayer>,
+    db: db::Db,
+    reads: db::Db,
 ) {
-    let db = Rc::new(db::Db::open_default().expect("db"));
-    let folder = Rc::new(RefCell::new(start));
-    let source = Rc::new(RefCell::new(Source::Folder(folder.borrow().clone())));
+    let db = Rc::new(db);
+    let source = start.clone().or(default).map_or(Source::Empty, Source::Folder);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -182,14 +225,20 @@ fn build_ui(
     toasts.set_child(Some(&split));
     window.set_content(Some(&toasts));
 
-    let feedback: ops::Feedback = {
+    let show_toast: ops::ShowToast = {
         let toasts = toasts.downgrade();
-        Rc::new(move |message| {
+        Rc::new(move |toast| {
             if let Some(toasts) = toasts.upgrade() {
-                let toast = adw::Toast::new(message);
-                toast.set_use_markup(false);
                 toasts.add_toast(toast);
             }
+        })
+    };
+    let feedback: ops::Feedback = {
+        let show_toast = show_toast.clone();
+        Rc::new(move |message| {
+            let toast = adw::Toast::new(message);
+            toast.set_use_markup(false);
+            show_toast(toast);
         })
     };
 
@@ -201,16 +250,14 @@ fn build_ui(
         Rc::new(move |old, destination, stamps| playback.path_changed(old, destination, stamps))
     };
     let on_menu: grid::MenuFn = {
-        let (db, slot, menus, feedback) = (
-            db.clone(),
-            refresh_slot.clone(),
-            menus.clone(),
-            feedback.clone(),
-        );
+        let (slot, menus, feedback) = (refresh_slot.clone(), menus.clone(), feedback.clone());
+        let show_toast = show_toast.clone();
+        let path_changed = path_changed.clone();
         Rc::new(move |anchor, path| {
             let refresh = slot.borrow().clone()?;
             ops::show_menu(
-                anchor, path, db.clone(), refresh, feedback.clone(), path_changed.clone(), &menus,
+                anchor, path, refresh, feedback.clone(), path_changed.clone(),
+                show_toast.clone(), &menus,
             )
         })
     };
@@ -251,6 +298,20 @@ fn build_ui(
 
     let open = icon_button("folder-open-symbolic", "Open Folder");
     let header = adw::HeaderBar::new();
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some("Search library"));
+    search.set_width_chars(10);
+    search.set_max_width_chars(16);
+    search.add_css_class("library-search");
+    header.pack_start(&search);
+    let menu = gio::Menu::new();
+    menu.append(Some("Pengaturan folder"), Some("win.folder-settings"));
+    let header_menu = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Library menu")
+        .menu_model(&menu)
+        .build();
+    header.pack_end(&header_menu);
     header.pack_end(&open);
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
@@ -274,8 +335,17 @@ fn build_ui(
         .build();
     stack.add_named(&grid.scrolled, Some("grid"));
     stack.add_named(&status, Some("status"));
+    let loading = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    loading.add_css_class("library-loading");
+    loading.set_valign(gtk::Align::Center);
+    loading.set_halign(gtk::Align::Center);
+    let spinner = gtk::Spinner::new();
+    spinner.set_halign(gtk::Align::Center);
+    loading.append(&spinner);
+    loading.append(&gtk::Label::new(Some("Loading library…")));
+    stack.add_named(&loading, Some("loading"));
     toolbar.set_content(Some(&stack));
-    let content = adw::NavigationPage::new(&toolbar, &source.borrow().title());
+    let content = adw::NavigationPage::new(&toolbar, &source.title());
     split.set_content(Some(&content));
     split.set_show_content(true);
     let condition = adw::BreakpointCondition::parse("max-width: 680sp").expect("breakpoint condition");
@@ -283,142 +353,44 @@ fn build_ui(
     breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
     window.add_breakpoint(breakpoint);
 
-    let status_action = Rc::new(Cell::new(None::<StatusAction>));
-    let refresh: Refresh = {
-        let (db, source, status_action) = (db.clone(), source.clone(), status_action.clone());
-        let (content, stack, status, status_button, dropdown) = (
-            content.downgrade(),
-            stack.downgrade(),
-            status.downgrade(),
-            status_button.downgrade(),
-            dropdown.downgrade(),
-        );
-        let (model, selection) = (grid.model.downgrade(), grid.selection.downgrade());
-        let clear_durations = grid.clear_durations.clone();
-        Rc::new(move || {
-            let (
-                Some(content),
-                Some(stack),
-                Some(status),
-                Some(status_button),
-                Some(dropdown),
-                Some(model),
-                Some(selection),
-            ) = (
-                content.upgrade(),
-                stack.upgrade(),
-                status.upgrade(),
-                status_button.upgrade(),
-                dropdown.upgrade(),
-                model.upgrade(),
-                selection.upgrade(),
-            ) else {
-                return;
-            };
-
-            let active = source.borrow().clone();
-            let title = active.title();
-            content.set_title(&title);
-            let filter = match dropdown.selected() {
-                1 => Some(scan::Kind::Image),
-                2 => Some(scan::Kind::Video),
-                _ => None,
-            };
-            let mut visible = Vec::new();
-            let message = match active.paths(&db) {
-                Err(error) => {
-                    eprintln!("Could not load collection {title}: {error}");
-                    Some(Status::query_error())
-                }
-                Ok(paths) if paths.is_empty() => Some(active.empty_status()),
-                Ok(paths) => {
-                    visible.extend(paths.into_iter().filter_map(|path| {
-                        filter
-                            .map_or(true, |kind| scan::kind_of(&path) == Some(kind))
-                            .then(|| path.to_string_lossy().into_owned())
-                    }));
-                    filter.filter(|_| visible.is_empty()).map(Status::filtered)
-                }
-            };
-
-            menus.close();
-            selection.set_selected(gtk::INVALID_LIST_POSITION);
-            clear_durations();
-            let paths: Vec<_> = visible.iter().map(String::as_str).collect();
-            model.splice(0, model.n_items(), &paths);
-            if let Some(message) = message {
-                let icon = if message.icon == "edit-tag-symbolic"
-                    && !gtk::IconTheme::for_display(&status.display()).has_icon(message.icon)
-                {
-                    "user-bookmarks-symbolic"
-                } else {
-                    message.icon
-                };
-                status.set_icon_name(Some(icon));
-                status.set_title(message.title);
-                status.set_description(Some(message.description));
-                status_action.set(message.action);
-                if let Some(action) = message.action {
-                    status_button.set_label(match action {
-                        StatusAction::Open => "Open Folder",
-                        StatusAction::ShowAll => "Show All",
-                        StatusAction::Retry => "Retry",
-                    });
-                }
-                status_button.set_visible(message.action.is_some());
-                stack.set_visible_child_name("status");
-            } else {
-                status_action.set(None);
-                stack.set_visible_child_name("grid");
-            }
-        })
-    };
-
-    let rows = Rc::new(RefCell::new(SourceRows::new()));
-    let new_album = new_album_row(db.clone(), refresh_slot.clone(), feedback.clone());
+    let new_album = new_album_row(refresh_slot.clone(), feedback.clone());
     sidebar.append(&new_album);
-    let refresh_all: Refresh = {
-        let (sidebar, new_album) = (sidebar.downgrade(), new_album.downgrade());
-        let (db, folder, source, rows, refresh) =
-            (db.clone(), folder.clone(), source.clone(), rows.clone(), refresh.clone());
-        Rc::new(move || {
-            if let (Some(sidebar), Some(new_album)) = (sidebar.upgrade(), new_album.upgrade()) {
-                let directory = folder.borrow().clone();
-                let mut active = source.borrow().clone();
-                rows.borrow_mut().clear();
-                let (rebuilt, tags_loaded) = rebuild_sidebar(&sidebar, &new_album, &db, &directory);
-                if tags_loaded
-                    && matches!(&active, Source::Tag(_))
-                    && !rebuilt.iter().any(|(_, candidate)| *candidate == active)
-                {
-                    active = Source::Folder(directory);
-                    *source.borrow_mut() = active.clone();
-                }
-                let selected = rebuilt
-                    .iter()
-                    .find(|(_, candidate)| *candidate == active)
-                    .and_then(|(row, _)| row.upgrade());
-                *rows.borrow_mut() = rebuilt;
-                sidebar.select_row(selected.as_ref());
-            }
-            refresh();
-        })
-    };
-    *refresh_slot.borrow_mut() = Some(refresh_all.clone());
+    let (watch, events) = start_monitor_worker();
+    let state = Rc::new(Library {
+        reads: RefCell::new(Some(reads)), source: RefCell::new(source),
+        opened: RefCell::new(start), generation: Cell::new(0), render_generation: Cell::new(0),
+        scan_running: Cell::new(false), catalog_generation: Cell::new(0), catalog_valid: Cell::new(false),
+        catalog: RefCell::new(None), loaded: RefCell::new(None), rows: RefCell::new(Vec::new()),
+        watched: RefCell::new(Vec::new()), watch, pending_moves: RefCell::new(Vec::new()),
+        debounce: RefCell::new(None),
+        status_action: Cell::new(None), menus, feedback, path_changed,
+        sidebar: sidebar.downgrade(), new_album: new_album.downgrade(),
+        content: content.downgrade(), stack: stack.downgrade(), spinner: spinner.downgrade(),
+        status: status.downgrade(), status_button: status_button.downgrade(),
+        dropdown: dropdown.downgrade(), search: search.downgrade(),
+        model: grid.model.downgrade(), selection: grid.selection.downgrade(),
+        clear_durations: grid.clear_durations.clone(),
+    });
 
+    *refresh_slot.borrow_mut() = Some({
+        let state = Rc::downgrade(&state);
+        Rc::new(move || {
+            if let Some(state) = state.upgrade() {
+                state.refresh();
+            }
+        })
+    });
     {
-        let (source, refresh) = (source.clone(), refresh.clone());
+        let state = state.clone();
         sidebar.connect_row_selected(move |_, row| {
-            let Some(row) = row else {
-                return;
-            };
-            let selected = rows.borrow().iter().find_map(|(candidate, source)| {
+            let Some(row) = row else { return };
+            let selected = state.rows.borrow().iter().find_map(|(candidate, source)| {
                 (candidate.upgrade().as_ref() == Some(row)).then(|| source.clone())
             });
             if let Some(selected) = selected {
-                if *source.borrow() != selected {
-                    *source.borrow_mut() = selected;
-                    refresh();
+                if *state.source.borrow() != selected {
+                    *state.source.borrow_mut() = selected;
+                    state.load_source();
                 }
             }
         });
@@ -432,24 +404,18 @@ fn build_ui(
         });
     }
     {
-        let (split, refresh_all) = (split.downgrade(), refresh_all.clone());
+        let (state, split) = (Rc::downgrade(&state), split.downgrade());
         open.connect_clicked(move |button| {
             let window = button.root().and_downcast::<gtk::Window>();
-            let (split, folder, source, refresh, feedback) = (
-                split.clone(),
-                folder.clone(),
-                source.clone(),
-                refresh_all.clone(),
-                feedback.clone(),
-            );
+            let (state, split) = (state.clone(), split.clone());
+            // GTK's FileDialog returns a GIO file because std has no native folder picker.
             gtk::FileDialog::new().select_folder(
-                window.as_ref(),
-                gio::Cancellable::NONE,
-                move |result| {
-                    if let Some(dir) = ops::local_folder(result, &feedback) {
-                        *folder.borrow_mut() = dir.clone();
-                        *source.borrow_mut() = Source::Folder(dir);
-                        refresh();
+                window.as_ref(), gio::Cancellable::NONE, move |result| {
+                    let Some(state) = state.upgrade() else { return };
+                    if let Some(dir) = ops::local_folder(result, &state.feedback) {
+                        *state.opened.borrow_mut() = Some(dir.clone());
+                        *state.source.borrow_mut() = Source::Folder(dir);
+                        state.refresh();
                         if let Some(split) = split.upgrade() {
                             split.set_show_content(true);
                         }
@@ -459,29 +425,76 @@ fn build_ui(
         });
     }
     {
-        let refresh = refresh.clone();
-        dropdown.connect_selected_notify(move |_| refresh());
+        let state = Rc::downgrade(&state);
+        dropdown.connect_selected_notify(move |_| {
+            if let Some(state) = state.upgrade() {
+                state.render();
+            }
+        });
     }
     {
+        let state = Rc::downgrade(&state);
+        search.connect_search_changed(move |_| {
+            if let Some(state) = state.upgrade() {
+                state.render();
+            }
+        });
+    }
+    let focus_search = gio::SimpleAction::new("focus-search", None);
+    let weak_search = search.downgrade();
+    let weak_split = split.downgrade();
+    focus_search.connect_activate(move |_, _| {
+        if let (Some(search), Some(split)) = (weak_search.upgrade(), weak_split.upgrade()) {
+            split.set_show_content(true);
+            search.grab_focus();
+        }
+    });
+    window.add_action(&focus_search);
+    app.set_accels_for_action("win.focus-search", &["<Control>f"]);
+
+    let folder_settings = gio::SimpleAction::new("folder-settings", None);
+    {
+        let (state, window) = (Rc::downgrade(&state), window.downgrade());
+        folder_settings.connect_activate(move |_, _| {
+            if let (Some(state), Some(window)) = (state.upgrade(), window.upgrade()) {
+                show_folder_settings(&state, &window);
+            }
+        });
+    }
+    window.add_action(&folder_settings);
+
+    {
         let (open, dropdown) = (open.downgrade(), dropdown.downgrade());
-        status_button.connect_clicked(move |_| match status_action.get() {
-            Some(StatusAction::Open) => {
-                if let Some(open) = open.upgrade() {
-                    open.emit_clicked();
+        let state = Rc::downgrade(&state);
+        status_button.connect_clicked(move |_| {
+            let Some(state) = state.upgrade() else { return };
+            match state.status_action.get() {
+                Some(StatusAction::Open) => {
+                    if let Some(open) = open.upgrade() {
+                        open.emit_clicked();
+                    }
                 }
-            }
-            Some(StatusAction::ShowAll) => {
-                if let Some(dropdown) = dropdown.upgrade() {
-                    dropdown.set_selected(0);
+                Some(StatusAction::ShowAll) => {
+                    if let Some(dropdown) = dropdown.upgrade() {
+                        dropdown.set_selected(0);
+                    }
                 }
+                Some(StatusAction::Retry) => state.refresh(),
+                None => {}
             }
-            Some(StatusAction::Retry) => refresh(),
-            None => {}
         });
     }
 
     connect_item_actions(&grid, &item_actions, on_menu);
-    refresh_all();
+    {
+        let state = Rc::downgrade(&state);
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            let Some(state) = state.upgrade() else { return glib::ControlFlow::Break };
+            state.handle_monitor_events(&events);
+            glib::ControlFlow::Continue
+        });
+    }
+    state.refresh();
     window.present();
 }
 
@@ -594,9 +607,12 @@ fn folder_name(path: &Path) -> String {
 fn rebuild_sidebar(
     sidebar: &gtk::ListBox,
     new_album: &gtk::ListBoxRow,
-    db: &db::Db,
-    folder: &Path,
-) -> (SourceRows, bool) {
+    folders: &[db::Folder],
+    opened: Option<&Path>,
+    months: impl DoubleEndedIterator<Item = scan::Month>,
+    albums: &[String],
+    tags: &[String],
+) -> SourceRows {
     let mut index = 0;
     while let Some(row) = sidebar.row_at_index(index) {
         if row == *new_album {
@@ -620,11 +636,7 @@ fn rebuild_sidebar(
         row.set_child(Some(&label));
         if let Some(source) = source {
             if let Source::Folder(path) = &source {
-                let full_path = std::env::current_dir().map_or_else(
-                    |_| path.clone(),
-                    |cwd| cwd.join(path),
-                );
-                row.set_tooltip_text(Some(&full_path.to_string_lossy()));
+                row.set_tooltip_text(Some(&path.to_string_lossy()));
             }
             rows.push((row.downgrade(), source));
         } else {
@@ -641,34 +653,28 @@ fn rebuild_sidebar(
     };
 
     add_row("Folder", None, true);
-    add_row(&folder_name(folder), Some(Source::Folder(folder.to_owned())), true);
+    for folder in folders {
+        add_row(&folder_name(&folder.path), Some(Source::Folder(folder.path.clone())), true);
+    }
+    if let Some(path) = opened.filter(|path| !folders.iter().any(|folder| folder.path == *path)) {
+        add_row(&folder_name(path), Some(Source::Folder(path.to_owned())), true);
+    }
+    add_row("Timeline", None, true);
+    for month in months.rev() {
+        add_row(&month.title(), Some(Source::Month(month)), true);
+    }
     add_row("Albums", None, true);
-    match db.albums() {
-        Ok(albums) => {
-            for name in albums {
-                add_row(&name, Some(Source::Album(name.clone())), true);
-            }
-        }
-        Err(error) => eprintln!("Could not list albums: {error}"),
+    for name in albums {
+        add_row(name, Some(Source::Album(name.clone())), true);
     }
     add_row("Tags", None, false);
-    let tags_loaded = match db.tags() {
-        Ok(tags) => {
-            for name in tags {
-                add_row(&name, Some(Source::Tag(name.clone())), false);
-            }
-            true
-        }
-        Err(error) => {
-            eprintln!("Could not list tags: {error}");
-            false
-        }
-    };
-    (rows, tags_loaded)
+    for name in tags {
+        add_row(name, Some(Source::Tag(name.clone())), false);
+    }
+    rows
 }
 
 fn new_album_row(
-    db: Rc<db::Db>,
     refresh_slot: Rc<RefCell<Option<Refresh>>>,
     feedback: ops::Feedback,
 ) -> gtk::ListBoxRow {
@@ -683,22 +689,28 @@ fn new_album_row(
         if name.is_empty() {
             return;
         }
-        match db.create_album(name) {
-            Ok(()) => {
-                entry.set_text("");
-                if let Some(popover) = weak.upgrade() {
-                    popover.popdown();
+        let name = name.to_owned();
+        let (entry, popover) = (entry.downgrade(), weak.clone());
+        let (refresh_slot, feedback) = (refresh_slot.clone(), feedback.clone());
+        let _task = glib::spawn_future_local(async move {
+            match ops::with_db(move |db| db.create_album(&name)).await {
+                Ok(()) => {
+                    if let Some(entry) = entry.upgrade() {
+                        entry.set_text("");
+                    }
+                    if let Some(popover) = popover.upgrade() {
+                        popover.popdown();
+                    }
+                    if let Some(refresh) = refresh_slot.borrow().as_ref() {
+                        refresh();
+                    }
                 }
-                let refresh = refresh_slot.borrow().clone();
-                if let Some(refresh) = refresh {
-                    refresh();
+                Err(error) => {
+                    eprintln!("Could not create the album: {error}");
+                    feedback("Could not create the album");
                 }
             }
-            Err(error) => {
-                eprintln!("Could not create album {name}: {error}");
-                feedback("Could not create the album");
-            }
-        }
+        });
     });
 
     let button = gtk::MenuButton::builder()
@@ -712,4 +724,740 @@ fn new_album_row(
     row.set_activatable(false);
     row.set_focusable(false);
     row
+}
+
+struct Library {
+    reads: RefCell<Option<db::Db>>,
+    source: RefCell<Source>,
+    opened: RefCell<Option<PathBuf>>,
+    generation: Cell<u64>,
+    render_generation: Cell<u64>,
+    scan_running: Cell<bool>,
+    catalog_generation: Cell<u64>,
+    catalog_valid: Cell<bool>,
+    catalog: RefCell<Option<Arc<Catalog>>>,
+    loaded: RefCell<Option<Rc<Loaded>>>,
+    rows: RefCell<SourceRows>,
+    watched: RefCell<Vec<PathBuf>>,
+    watch: mpsc::Sender<Vec<PathBuf>>,
+    pending_moves: RefCell<Vec<MonitorMove>>,
+    debounce: RefCell<Option<glib::SourceId>>,
+    status_action: Cell<Option<StatusAction>>,
+    menus: Rc<ops::ItemMenu>,
+    feedback: ops::Feedback,
+    path_changed: ops::PathChanged,
+    sidebar: glib::WeakRef<gtk::ListBox>,
+    new_album: glib::WeakRef<gtk::ListBoxRow>,
+    content: glib::WeakRef<adw::NavigationPage>,
+    stack: glib::WeakRef<gtk::Stack>,
+    spinner: glib::WeakRef<gtk::Spinner>,
+    status: glib::WeakRef<adw::StatusPage>,
+    status_button: glib::WeakRef<gtk::Button>,
+    dropdown: glib::WeakRef<gtk::DropDown>,
+    search: glib::WeakRef<gtk::SearchEntry>,
+    model: glib::WeakRef<gtk::StringList>,
+    selection: glib::WeakRef<gtk::SingleSelection>,
+    clear_durations: Rc<dyn Fn()>,
+}
+
+impl Library {
+    fn refresh(self: &Rc<Self>) {
+        self.catalog_generation.set(self.catalog_generation.get() + 1);
+        self.catalog_valid.set(false);
+        self.load_source();
+    }
+
+    fn load_source(self: &Rc<Self>) {
+        self.generation.set(self.generation.get() + 1);
+        self.render_generation.set(self.render_generation.get() + 1);
+        self.loaded.take();
+        self.clear_grid();
+        if let Some(content) = self.content.upgrade() {
+            content.set_title(&self.source.borrow().title());
+        }
+        if let Some(stack) = self.stack.upgrade() {
+            stack.set_visible_child_name("loading");
+        }
+        if let Some(spinner) = self.spinner.upgrade() {
+            spinner.start();
+        }
+        self.start_scan();
+    }
+
+    fn start_scan(self: &Rc<Self>) {
+        if self.scan_running.replace(true) {
+            return;
+        }
+        let generation = self.generation.get();
+        let catalog_generation = self.catalog_generation.get();
+        let source = self.source.borrow().clone();
+        let opened = self.opened.borrow().clone();
+        let previous_catalog = self.catalog.borrow().clone();
+        let cached = previous_catalog.clone().filter(|_| self.catalog_valid.get());
+        let reads = self.reads.take();
+        let watch = self.watch.clone();
+        let existing_watches = self.watched.borrow().clone();
+        let moves = self.pending_moves.take();
+        let weak = Rc::downgrade(self);
+        let _task = glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let reads = reads.map_or_else(db::Db::connect_default, Ok)?;
+                let moved = apply_monitor_moves(&reads, previous_catalog.as_deref(), moves);
+                let result = load_library(&reads, source, opened, cached, watch, existing_watches);
+                Ok::<_, rusqlite::Error>((reads, moved, result))
+            }).await;
+            let Some(state) = weak.upgrade() else { return };
+            let result = match result {
+                Ok(Ok((reads, moved, result))) => {
+                    state.reads.replace(Some(reads));
+                    for (old, new, stamps, update) in moved {
+                        if let Err(error) = update {
+                            eprintln!("Could not update links for {}: {error}", old.display());
+                            (state.feedback)("File renamed, but links could not be updated");
+                        }
+                        (state.path_changed)(&old, Some(&new), stamps);
+                    }
+                    result.map_err(|error| error.to_string())
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("library scan worker failed".to_owned()),
+            };
+            state.scan_running.set(false);
+            if generation != state.generation.get() {
+                if catalog_generation == state.catalog_generation.get() {
+                    if let Ok((catalog, ..)) = &result {
+                        state.catalog.replace(Some(catalog.clone()));
+                        state.catalog_valid.set(true);
+                    }
+                }
+                state.start_scan();
+                return;
+            }
+            match result {
+                Ok((catalog, loaded, albums, tags)) => {
+                    state.catalog.replace(Some(catalog.clone()));
+                    state.catalog_valid.set(true);
+                    let opened_is_configured = state.opened.borrow().as_ref().is_some_and(|opened| {
+                        catalog.folders.iter().any(|folder| *opened == folder.path)
+                    });
+                    if opened_is_configured {
+                        state.opened.take();
+                    }
+                    state.install_watches(catalog.watch_paths(&loaded.source, state.opened.borrow().as_ref()));
+                    *state.source.borrow_mut() = loaded.source.clone();
+                    if let Some(content) = state.content.upgrade() {
+                        content.set_title(&loaded.source.title());
+                    }
+                    state.update_sidebar(&catalog, &albums, &tags);
+                    state.loaded.replace(Some(Rc::new(loaded)));
+                    state.render();
+                }
+                Err(error) => {
+                    eprintln!("Could not load the library: {error}");
+                    state.show_status(Status::query_error());
+                }
+            }
+        });
+    }
+
+    fn update_sidebar(&self, catalog: &Catalog, albums: &[String], tags: &[String]) {
+        let (Some(sidebar), Some(new_album)) = (self.sidebar.upgrade(), self.new_album.upgrade()) else {
+            return;
+        };
+        self.rows.borrow_mut().clear();
+        let rows = rebuild_sidebar(
+            &sidebar, &new_album, &catalog.folders, self.opened.borrow().as_deref(),
+            catalog.timeline.keys().copied(), albums, tags,
+        );
+        let selected = rows.iter()
+            .find(|(_, candidate)| *candidate == *self.source.borrow())
+            .and_then(|(row, _)| row.upgrade());
+        *self.rows.borrow_mut() = rows;
+        sidebar.select_row(selected.as_ref());
+    }
+
+    fn clear_grid(&self) {
+        self.menus.close();
+        if let Some(selection) = self.selection.upgrade() {
+            selection.set_selected(gtk::INVALID_LIST_POSITION);
+        }
+        (self.clear_durations)();
+        if let Some(model) = self.model.upgrade() {
+            model.splice(0, model.n_items(), &[]);
+        }
+    }
+
+    fn render(self: &Rc<Self>) {
+        let (Some(loaded), Some(dropdown), Some(search), Some(stack)) = (
+            self.loaded.borrow().clone(), self.dropdown.upgrade(), self.search.upgrade(), self.stack.upgrade(),
+        ) else { return };
+        let generation = self.render_generation.get() + 1;
+        self.render_generation.set(generation);
+        self.clear_grid();
+        let filter = match dropdown.selected() {
+            1 => Some(scan::Kind::Image),
+            2 => Some(scan::Kind::Video),
+            _ => None,
+        };
+        let query = search.text().trim().to_lowercase();
+        let items = match &loaded.items {
+            Ok(items) => items,
+            Err(error) => {
+                eprintln!("Could not load {}: {error}", loaded.source.title());
+                self.show_status(Status::query_error());
+                return;
+            }
+        };
+        if items.is_empty() {
+            self.show_status(loaded.source.empty_status());
+            return;
+        }
+        self.status_action.set(None);
+        let weak = Rc::downgrade(self);
+        let stack = stack.downgrade();
+        let _task = glib::spawn_future_local(async move {
+            let Ok(items) = &loaded.items else { return };
+            // Feed large listings in batches so input and redraw can interleave.
+            for batch in items.chunks(1024) {
+                let Some(state) = weak.upgrade().filter(|state| state.render_generation.get() == generation) else {
+                    return;
+                };
+                let Some(model) = state.model.upgrade() else { return };
+                let visible: Vec<_> = batch.iter()
+                    .filter(|item| filter.is_none() || item.kind == filter)
+                    .filter(|item| query.is_empty() || item.matches(&query))
+                    .map(|item| item.path.as_str())
+                    .collect();
+                if !visible.is_empty() {
+                    let first = model.n_items() == 0;
+                    model.splice(model.n_items(), 0, &visible);
+                    if first {
+                        if let Some(spinner) = state.spinner.upgrade() {
+                            spinner.stop();
+                        }
+                        if let Some(stack) = stack.upgrade() {
+                            stack.set_visible_child_name("grid");
+                        }
+                    }
+                }
+                drop(state);
+                glib::timeout_future(Duration::from_millis(1)).await;
+            }
+            let Some(state) = weak.upgrade().filter(|state| state.render_generation.get() == generation) else {
+                return;
+            };
+            if state.model.upgrade().is_some_and(|model| model.n_items() == 0) {
+                if !query.is_empty() {
+                    state.show_status(Status {
+                        icon: "system-search-symbolic",
+                        title: "No search results",
+                        description: "Try a different filename, folder name, or tag.",
+                        action: None,
+                    });
+                } else if let Some(kind) = filter {
+                    state.show_status(Status::filtered(kind));
+                }
+            }
+        });
+    }
+
+    fn show_status(&self, message: Status) {
+        let (Some(stack), Some(status), Some(button)) =
+            (self.stack.upgrade(), self.status.upgrade(), self.status_button.upgrade())
+        else { return };
+        if let Some(spinner) = self.spinner.upgrade() {
+            spinner.stop();
+        }
+        let icon = if message.icon == "edit-tag-symbolic"
+            && !gtk::IconTheme::for_display(&status.display()).has_icon(message.icon)
+        {
+            "user-bookmarks-symbolic"
+        } else {
+            message.icon
+        };
+        status.set_icon_name(Some(icon));
+        status.set_title(message.title);
+        status.set_description(Some(message.description));
+        self.status_action.set(message.action);
+        if let Some(action) = message.action {
+            button.set_label(match action {
+                StatusAction::Open => "Open Folder",
+                StatusAction::ShowAll => "Show All",
+                StatusAction::Retry => "Retry",
+            });
+        }
+        button.set_visible(message.action.is_some());
+        stack.set_visible_child_name("status");
+    }
+
+    fn install_watches(&self, paths: Vec<PathBuf>) {
+        let _ = self.watch.send(paths.clone());
+        self.watched.replace(paths);
+    }
+
+    fn handle_monitor_events(self: &Rc<Self>, events: &mpsc::Receiver<MonitorEvent>) {
+        let mut needs_scan = false;
+        for event in events.try_iter().take(1024) {
+            needs_scan = true;
+            if let MonitorEvent::Moved(moved) = event {
+                if !self.menus.is_busy(&moved.old) && !self.menus.is_busy(&moved.new) {
+                    self.pending_moves.borrow_mut().push(moved);
+                }
+            }
+        }
+        if needs_scan {
+            if let Some(timeout) = self.debounce.take() {
+                timeout.remove();
+            }
+            let weak = Rc::downgrade(self);
+            let timeout = glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                if let Some(state) = weak.upgrade() {
+                    state.debounce.take();
+                    state.refresh();
+                }
+            });
+            self.debounce.replace(Some(timeout));
+        }
+    }
+}
+
+struct Catalog {
+    folders: Vec<db::Folder>,
+    media: HashMap<PathBuf, Vec<Arc<scan::Media>>>,
+    timeline: BTreeMap<scan::Month, Vec<Arc<scan::Media>>>,
+    directories: HashMap<PathBuf, Vec<PathBuf>>,
+    stamps: HashMap<PathBuf, db::FileStamp>,
+}
+
+impl Catalog {
+    fn build(folders: Vec<db::Folder>, opened: Option<PathBuf>) -> Self {
+        let mut media = HashMap::new();
+        let mut directories = HashMap::new();
+        let mut timeline = BTreeMap::<_, Vec<_>>::new();
+        let mut known = BTreeMap::<PathBuf, Arc<scan::Media>>::new();
+        let mut stamps = HashMap::new();
+        let opened = opened.as_ref().filter(|path| !folders.iter().any(|folder| &folder.path == *path));
+        let roots = folders.iter().map(|folder| (&folder.path, folder.recursive))
+            .chain(opened.map(|path| (path, true)));
+        for (path, recursive) in roots {
+            let result = scan::scan(path, recursive);
+            let items = result.media.into_iter().map(|item| {
+                known.entry(item.path.clone()).or_insert_with(|| Arc::new(item)).clone()
+            }).collect();
+            media.insert(path.clone(), items);
+            directories.insert(path.clone(), result.directories);
+        }
+        for item in known.into_values() {
+            if let Some(month) = item.month {
+                timeline.entry(month).or_default().push(item.clone());
+            }
+            if let Some(stamp) = item.stamp {
+                stamps.insert(item.path.clone(), stamp);
+            }
+        }
+        Self { folders, media, timeline, directories, stamps }
+    }
+
+    fn watch_paths(&self, source: &Source, opened: Option<&PathBuf>) -> Vec<PathBuf> {
+        let current = match source {
+            Source::Folder(path) => self.directories.get_key_value(path).map(|(path, _)| path),
+            _ => None,
+        };
+        let roots: Vec<_> = current.into_iter()
+            .chain(opened.filter(|path| Some(*path) != current))
+            .chain(self.folders.iter().map(|folder| &folder.path))
+            .filter(|path| self.directories.get(*path).is_some_and(|dirs| !dirs.is_empty()))
+            .collect();
+        let mut added = HashSet::new();
+        roots.iter().copied()
+            .chain(roots.iter().flat_map(|path| self.directories.get(*path).into_iter().flatten()))
+            .filter(|path| added.insert((*path).clone()))
+            .take(scan::MAX_WATCHES)
+            .cloned().collect()
+    }
+}
+
+struct Loaded {
+    source: Source,
+    items: rusqlite::Result<Vec<SearchItem>>,
+}
+
+struct SearchItem {
+    path: String,
+    kind: Option<scan::Kind>,
+    filename: String,
+    folder: String,
+    tags: Vec<String>,
+}
+
+impl SearchItem {
+    fn new(path: &Path, kind: Option<scan::Kind>, tags: Option<&Vec<String>>) -> Self {
+        let lower = |part: Option<&std::ffi::OsStr>| {
+            part.map_or_else(String::new, |name| name.to_string_lossy().to_lowercase())
+        };
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            kind,
+            filename: lower(path.file_name()),
+            folder: lower(path.parent().and_then(Path::file_name)),
+            tags: tags.into_iter().flatten().map(|tag| tag.to_lowercase()).collect(),
+        }
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        self.filename.contains(query) || self.folder.contains(query)
+            || self.tags.iter().any(|tag| tag.contains(query))
+    }
+}
+
+type LibraryLoad = (Arc<Catalog>, Loaded, Vec<String>, Vec<String>);
+
+fn load_library(
+    db: &db::Db, mut source: Source, opened: Option<PathBuf>, cached: Option<Arc<Catalog>>,
+    watch: mpsc::Sender<Vec<PathBuf>>, existing_watches: Vec<PathBuf>,
+) -> rusqlite::Result<LibraryLoad> {
+    let catalog = match cached {
+        Some(catalog) => catalog,
+        None => {
+            let folders = db.folders()?;
+            // Start watching roots before traversal, including on the first scan.
+            let mut roots: Vec<_> = opened.iter().cloned()
+                .chain(folders.iter().map(|folder| folder.path.clone())).collect();
+            roots.extend(existing_watches);
+            let mut seen = HashSet::new();
+            roots.retain(|path| seen.insert(path.clone()));
+            roots.truncate(scan::MAX_WATCHES);
+            let _ = watch.send(roots);
+            Arc::new(Catalog::build(folders, opened))
+        }
+    };
+    let albums = db.albums()?;
+    let tags = db.tags()?;
+    let fallback = || db.default_folder().map(|path| path.map_or(Source::Empty, Source::Folder));
+    if matches!(&source, Source::Tag(name) if !tags.contains(name))
+        || matches!(&source, Source::Folder(path) if !catalog.media.contains_key(path))
+        || matches!(&source, Source::Month(month) if !catalog.timeline.contains_key(month))
+        || matches!(&source, Source::Empty if !catalog.folders.is_empty())
+    {
+        source = fallback()?;
+    }
+    let index = db.tags_by_path()?;
+    let indexed = |items: Option<&Vec<Arc<scan::Media>>>| {
+        items.into_iter().flatten().map(|item| {
+            SearchItem::new(&item.path, Some(item.kind), index.get(&item.path))
+        }).collect()
+    };
+    let collection = |paths: Vec<PathBuf>| {
+        paths.into_iter().map(|path| {
+            SearchItem::new(&path, scan::kind_of(&path), index.get(&path))
+        }).collect()
+    };
+    let items = match &source {
+        Source::Folder(path) => Ok(indexed(catalog.media.get(path))),
+        Source::Month(month) => Ok(indexed(catalog.timeline.get(month))),
+        Source::Album(name) => db.album_items(name).map(collection),
+        Source::Tag(name) => db.tag_items(name).map(collection),
+        Source::Empty => Ok(Vec::new()),
+    };
+    Ok((catalog, Loaded { source, items }, albums, tags))
+}
+
+struct MonitorMove {
+    old: PathBuf,
+    new: PathBuf,
+    after: Option<db::FileStamp>,
+    directory: bool,
+}
+
+enum MonitorEvent {
+    Changed,
+    Moved(MonitorMove),
+}
+
+type AppliedMove = (PathBuf, PathBuf, Option<(db::FileStamp, db::FileStamp)>, rusqlite::Result<()>);
+
+fn apply_monitor_moves(
+    db: &db::Db, catalog: Option<&Catalog>, moves: Vec<MonitorMove>,
+) -> Vec<AppliedMove> {
+    let mut seen = HashSet::new();
+    let mut stamps = HashMap::new();
+    let mut applied = Vec::new();
+    for MonitorMove { old, new, after, directory } in moves {
+        if !seen.insert((old.clone(), new.clone())) {
+            continue;
+        }
+        let known_directory = after.is_none() && catalog.is_some_and(|catalog| {
+            catalog.directories.values().flatten().any(|path| *path == old)
+        });
+        if directory || known_directory {
+            match db.rename_directory(&old, &new) {
+                Ok(paths) => {
+                    for (old, new) in paths {
+                        let stamp = db::FileStamp::read(&new).map(|stamp| (stamp, stamp));
+                        applied.push((old, new, stamp, Ok(())));
+                    }
+                }
+                Err(error) => applied.push((old, new, None, Err(error))),
+            }
+            continue;
+        }
+        let before = stamps.remove(&old)
+            .or_else(|| catalog.and_then(|catalog| catalog.stamps.get(&old).copied()))
+            .or(after);
+        let after = after.or(before);
+        if let Some(after) = after {
+            stamps.insert(new.clone(), after);
+        }
+        let stamps = before.zip(after);
+        let update = db.rename_path(&old, &new, stamps);
+        applied.push((old, new, stamps, update));
+    }
+    applied
+}
+
+fn start_monitor_worker() -> (mpsc::Sender<Vec<PathBuf>>, mpsc::Receiver<MonitorEvent>) {
+    let (watch_tx, watch_rx) = mpsc::channel::<Vec<PathBuf>>();
+    let (event_tx, event_rx) = mpsc::channel();
+    let _thread = std::thread::spawn(move || {
+        let context = glib::MainContext::new();
+        let result = context.with_thread_default(|| {
+            context.block_on(async move {
+                let mut monitors = HashMap::<PathBuf, gio::FileMonitor>::new();
+                loop {
+                    let mut paths = None;
+                    loop {
+                        match watch_rx.try_recv() {
+                            Ok(latest) => paths = Some(latest),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => return,
+                        }
+                    }
+                    if let Some(paths) = paths {
+                        monitors.retain(|path, monitor| {
+                            if paths.contains(path) {
+                                true
+                            } else {
+                                monitor.cancel();
+                                false
+                            }
+                        });
+                        for path in paths {
+                            if monitors.contains_key(&path) {
+                                continue;
+                            }
+                            // GIO watches directory changes because std has no filesystem monitor.
+                            let file = gio::File::for_path(&path);
+                            match file.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) {
+                                Ok(monitor) => {
+                                    let send = event_tx.clone();
+                                    monitor.connect_changed(move |_, file, other, event| {
+                                        let pair = match event {
+                                            gio::FileMonitorEvent::MovedIn => other.and_then(|other| other.path()).zip(file.path()),
+                                            gio::FileMonitorEvent::Renamed | gio::FileMonitorEvent::MovedOut =>
+                                                file.path().zip(other.and_then(|other| other.path())),
+                                            _ => None,
+                                        };
+                                        let event = match pair {
+                                            Some((old, new)) => {
+                                                let metadata = std::fs::metadata(&new).ok();
+                                                let directory = metadata.as_ref().is_some_and(|metadata| metadata.is_dir());
+                                                let after = metadata.as_ref().and_then(db::FileStamp::from_metadata);
+                                                MonitorEvent::Moved(MonitorMove { old, new, after, directory })
+                                            }
+                                            None => MonitorEvent::Changed,
+                                        };
+                                        let _ = send.send(event);
+                                    });
+                                    monitors.insert(path, monitor);
+                                }
+                                Err(error) => eprintln!("Could not monitor {}: {error}", path.display()),
+                            }
+                        }
+                    }
+                    glib::timeout_future(Duration::from_millis(100)).await;
+                }
+            })
+        });
+        if let Err(error) = result {
+            eprintln!("Could not start folder monitoring: {error}");
+        }
+    });
+    (watch_tx, event_rx)
+}
+
+fn show_folder_settings(state: &Rc<Library>, window: &adw::ApplicationWindow) {
+    let dialog = adw::PreferencesDialog::new();
+    dialog.set_title("Pengaturan folder");
+    dialog.set_search_enabled(false);
+    let page = adw::PreferencesPage::new();
+    page.set_title("Folder");
+    dialog.add(&page);
+
+    let controls = adw::PreferencesGroup::new();
+    let add = gtk::Button::with_label("Add Folder…");
+    controls.set_header_suffix(Some(&add));
+    controls.set_title("Library folders");
+    page.add(&controls);
+
+    let settings = Rc::new(FolderSettings {
+        state: Rc::downgrade(state),
+        window: window.downgrade(),
+        page: page.downgrade(),
+        group: glib::WeakRef::new(),
+        add: add.downgrade(),
+        busy: Cell::new(false),
+    });
+    add.connect_clicked({
+        let settings = settings.clone();
+        move |_| {
+            let Some(window) = settings.window.upgrade() else { return };
+            let settings = settings.clone();
+            // GTK's FileDialog returns a GIO file because std has no native folder picker.
+            gtk::FileDialog::new().select_folder(Some(&window), gio::Cancellable::NONE, move |result| {
+                let Some(state) = settings.state.upgrade() else { return };
+                if let Some(path) = ops::local_folder(result, &state.feedback) {
+                    settings.change(true, "Could not add the folder", move |db| db.add_folder(&path));
+                }
+            });
+        }
+    });
+    settings.change(false, "Could not load library folders", |_| Ok(()));
+    dialog.present(Some(window));
+}
+
+struct FolderSettings {
+    state: std::rc::Weak<Library>,
+    window: glib::WeakRef<adw::ApplicationWindow>,
+    page: glib::WeakRef<adw::PreferencesPage>,
+    group: glib::WeakRef<adw::PreferencesGroup>,
+    add: glib::WeakRef<gtk::Button>,
+    busy: Cell<bool>,
+}
+
+impl FolderSettings {
+    fn populate(self: &Rc<Self>, folders: Vec<db::Folder>, default: Option<PathBuf>) {
+        let Some(page) = self.page.upgrade() else { return };
+        let group = adw::PreferencesGroup::new();
+        if let Some(old) = self.group.upgrade() {
+            page.remove(&old);
+        }
+        self.group.set(Some(&group));
+        page.add(&group);
+
+        if folders.is_empty() {
+            group.set_description(Some("Add a folder to start your library."));
+            return;
+        }
+
+        let default_row = adw::ComboRow::new();
+        default_row.set_title("Default start folder");
+        let names = gtk::StringList::new(&[]);
+        for folder in &folders {
+            names.append(&folder.path.to_string_lossy());
+        }
+        default_row.set_model(Some(&names));
+        let selected = folders.iter().position(|folder| Some(&folder.path) == default.as_ref());
+        default_row.set_selected(selected.map_or(gtk::INVALID_LIST_POSITION, |index| index as u32));
+        default_row.connect_selected_notify({
+            let settings = self.clone();
+            let paths: Vec<_> = folders.iter().map(|folder| folder.path.clone()).collect();
+            move |row| {
+                if let Some(path) = paths.get(row.selected() as usize) {
+                    let path = path.clone();
+                    settings.change(false, "Could not change the default folder", move |db| db.set_default_folder(&path));
+                }
+            }
+        });
+        group.add(&default_row);
+
+        for folder in folders {
+            let row = adw::ActionRow::new();
+            row.set_use_markup(false);
+            row.set_title(&folder_name(&folder.path));
+            row.set_subtitle(&folder.path.to_string_lossy());
+
+            let recursive = gtk::Switch::new();
+            recursive.set_valign(gtk::Align::Center);
+            recursive.set_active(folder.recursive);
+            let label = gtk::Label::new(Some("Include subfolders"));
+            recursive.update_property(&[gtk::accessible::Property::Label("Include subfolders")]);
+            row.add_suffix(&label);
+            row.add_suffix(&recursive);
+            recursive.connect_active_notify({
+                let (settings, path) = (self.clone(), folder.path.clone());
+                move |toggle| {
+                    let (path, active) = (path.clone(), toggle.is_active());
+                    settings.change(true, "Could not update the folder", move |db| db.set_folder_recursive(&path, active));
+                }
+            });
+
+            let remove = icon_button("user-trash-symbolic", "Remove from library");
+            remove.set_valign(gtk::Align::Center);
+            row.add_suffix(&remove);
+            remove.connect_clicked({
+                let settings = self.clone();
+                move |_| {
+                    let path = folder.path.clone();
+                    settings.change(true, "Could not remove the folder", move |db| db.remove_folder(&path));
+                }
+            });
+            group.add(&row);
+        }
+    }
+
+    fn change(
+        self: &Rc<Self>, refresh: bool, message: &'static str,
+        action: impl FnOnce(&db::Db) -> rusqlite::Result<()> + Send + 'static,
+    ) {
+        if self.busy.replace(true) {
+            return;
+        }
+        if let Some(group) = self.group.upgrade() {
+            group.set_sensitive(false);
+        }
+        if let Some(add) = self.add.upgrade() {
+            add.set_sensitive(false);
+        }
+        let settings = self.clone();
+        let _task = glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let db = db::Db::connect_default()?;
+                let edited = action(&db);
+                let folders = db.folders().and_then(|folders| Ok((folders, db.default_folder()?)));
+                Ok::<_, rusqlite::Error>((edited, folders))
+            }).await;
+            settings.busy.set(false);
+            if let Some(add) = settings.add.upgrade() {
+                add.set_sensitive(true);
+            }
+            if let Some(group) = settings.group.upgrade() {
+                group.set_sensitive(true);
+            }
+            let Some(state) = settings.state.upgrade() else { return };
+            match result {
+                Ok(Ok((edited, folders))) => {
+                    match edited {
+                        Ok(()) if refresh => state.refresh(),
+                        Ok(()) => {}
+                        Err(error) => {
+                            eprintln!("{message}: {error}");
+                            (state.feedback)(message);
+                        }
+                    }
+                    match folders {
+                        Ok((folders, default)) => settings.populate(folders, default),
+                        Err(error) => {
+                            eprintln!("Could not load library folders: {error}");
+                            (state.feedback)("Could not load library folders");
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    eprintln!("{message}: {error}");
+                    (state.feedback)(message);
+                }
+                Err(_) => (state.feedback)(message),
+            }
+        });
+    }
 }

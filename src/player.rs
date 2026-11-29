@@ -1,8 +1,13 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::hash_map::DefaultHasher,
     ffi::{CStr, CString},
+    fs,
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     rc::{Rc, Weak},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -13,11 +18,14 @@ use crate::{
     db::{Db, FileStamp},
     mpv::{self, cstr, EndReason, Event, Mpv, Property},
     ops::Feedback,
+    scan::{kind_of, Kind},
 };
 
 const RESUME_TIMEOUT: Duration = Duration::from_secs(3);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(2);
+const PREVIEW_DELAY: Duration = Duration::from_millis(120);
+const PREVIEW_BUCKET_SECONDS: u64 = 2;
 
 #[derive(Default)]
 pub struct LibraryPlayer {
@@ -36,7 +44,7 @@ impl LibraryPlayer {
     ) {
         let current = self.player.borrow().upgrade().filter(|player| !player.closed.get());
         if let (Some(window), Some(player)) = (self.window.upgrade(), current) {
-            player.request(path);
+            player.open_from_grid(grid, path);
             window.present();
             return;
         }
@@ -68,7 +76,7 @@ impl LibraryPlayer {
         });
         self.window.set(Some(&window));
         self.player.replace(Rc::downgrade(&player));
-        player.request(path);
+        player.open_from_grid(grid, path);
         window.present();
         player.area.grab_focus();
     }
@@ -91,7 +99,22 @@ impl LibraryPlayer {
         if state.next.as_deref() == Some(old) {
             state.next = destination.map(Path::to_path_buf);
         }
+        let playlist_index = state.playlist.iter().position(|path| path.as_path() == old);
+        if let Some(index) = playlist_index {
+            if let Some(path) = destination {
+                state.playlist[index] = path.to_path_buf();
+            } else {
+                state.playlist.remove(index);
+                state.current = state.current.and_then(|current| match current.cmp(&index) {
+                    std::cmp::Ordering::Less => Some(current),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(current - 1),
+                });
+            }
+        }
+        let mut media_changed = false;
         if let Some(media) = state.media.as_mut().filter(|media| media.path.as_path() == old) {
+            media_changed = true;
             if let Some(path) = destination {
                 media.path = path.to_path_buf();
                 media.stamp = stamps.filter(|(before, _)| Some(*before) == media.stamp)
@@ -101,6 +124,13 @@ impl LibraryPlayer {
                 media.trashed = true;
                 media.stamp = None;
             }
+        }
+        drop(state);
+        if playlist_index.is_some() {
+            player.refresh_playlist();
+        }
+        if media_changed {
+            player.preview.dismiss();
         }
     }
 }
@@ -136,11 +166,25 @@ struct Seek {
 }
 
 struct State {
+    playlist: Vec<PathBuf>,
+    current: Option<usize>,
     next: Option<PathBuf>,
     media: Option<Media>,
     paused: bool,
     volume: f64,
     muted: bool,
+}
+
+impl State {
+    fn neighbor(&self, forward: bool) -> Option<&PathBuf> {
+        let index = match (self.current, forward) {
+            (Some(index), true) => index + 1,
+            (Some(index), false) => index.checked_sub(1)?,
+            (None, true) => 0,
+            (None, false) => return None,
+        };
+        self.playlist.get(index)
+    }
 }
 
 struct Player {
@@ -154,6 +198,8 @@ struct Player {
     timer: RefCell<Option<glib::SourceId>>,
     syncing: Cell<bool>,
     scrub: Cell<Option<u64>>,
+    seek_pointer_x: Cell<Option<f64>>,
+    preview: SeekPreview,
     volume_drag: Cell<bool>,
     last_interaction: Cell<Instant>,
     area: gtk::GLArea,
@@ -164,6 +210,13 @@ struct Player {
     seek: gtk::Scale,
     time: gtk::Label,
     play: gtk::Button,
+    previous: gtk::Button,
+    next: gtk::Button,
+    playlist_toggle: gtk::ToggleButton,
+    playlist_panel: gtk::Revealer,
+    playlist_view: gtk::ListView,
+    playlist_selection: gtk::SingleSelection,
+    playlist_names: gtk::StringList,
     mute: gtk::Button,
     volume: gtk::Scale,
     fullscreen: gtk::Button,
@@ -202,9 +255,21 @@ impl Player {
         surface.set_clip_overlay(&status, true);
 
         let seek = scale(1.0, "Seek");
+        // The timeline uses its own preview popover for pointer feedback.
+        seek.set_has_tooltip(false);
+        let preview = SeekPreview::new(&seek);
         let time = gtk::Label::new(Some("0:00 / 0:00"));
         time.add_css_class("numeric");
         let play = gtk::Button::new();
+        let previous = gtk::Button::new();
+        button_label(&previous, "media-skip-backward-symbolic", "Previous video (P / Page Up)");
+        let next = gtk::Button::new();
+        button_label(&next, "media-skip-forward-symbolic", "Next video (N / Page Down)");
+        let playlist_toggle = gtk::ToggleButton::builder()
+            .icon_name("view-list-symbolic")
+            .tooltip_text("Playlist (L)")
+            .build();
+        playlist_toggle.update_property(&[gtk::accessible::Property::Label("Playlist (L)")]);
         let mute = gtk::Button::new();
         let volume = scale(100.0, "Volume");
         volume.set_size_request(80, -1);
@@ -213,13 +278,16 @@ impl Player {
         button_label(&fullscreen, "view-fullscreen-symbolic", "Fullscreen (F)");
 
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.append(&previous);
         row.append(&play);
+        row.append(&next);
         row.append(&time);
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         row.append(&spacer);
         row.append(&mute);
         row.append(&volume);
+        row.append(&playlist_toggle);
         row.append(&fullscreen);
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
         panel.add_css_class("player-controls");
@@ -233,23 +301,83 @@ impl Player {
         surface.add_overlay(&revealer);
         surface.set_measure_overlay(&revealer, true);
 
+        let playlist_names = gtk::StringList::new(&[]);
+        let playlist_selection = gtk::SingleSelection::new(Some(playlist_names.clone()));
+        playlist_selection.set_autoselect(false);
+        playlist_selection.set_can_unselect(true);
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(|_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+            // Activation changes playback; moving list focus alone doesn't change the highlight.
+            item.set_selectable(false);
+            let title = gtk::Label::builder()
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_top(6)
+                .margin_bottom(6)
+                .build();
+            item.set_child(Some(&title));
+        });
+        factory.connect_bind(|_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+            let Some(name) = item.item().and_downcast::<gtk::StringObject>() else { return };
+            let Some(title) = item.child().and_downcast::<gtk::Label>() else { return };
+            title.set_label(&name.string());
+            title.set_tooltip_text(Some(&name.string()));
+        });
+        let playlist_view = gtk::ListView::new(Some(playlist_selection.clone()), Some(factory));
+        playlist_view.set_single_click_activate(true);
+        playlist_view.update_property(&[gtk::accessible::Property::Label("Playlist")]);
+        let playlist_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .width_request(260)
+            .child(&playlist_view)
+            .build();
+        let playlist_panel = gtk::Revealer::builder()
+            .hexpand(false)
+            .transition_type(gtk::RevealerTransitionType::SlideLeft)
+            .child(&playlist_scroll)
+            .build();
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        content.append(&surface);
+        content.append(&playlist_panel);
+
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
-        toolbar.set_content(Some(&surface));
+        toolbar.set_content(Some(&content));
         window.set_content(Some(&toolbar));
 
         let player = Rc::new(Self {
             window: window.downgrade(), db, feedback,
             engine: RefCell::new(None),
-            state: RefCell::new(State { next: None, media: None, paused: true, volume: 100.0, muted: false }),
+            state: RefCell::new(State {
+                playlist: Vec::new(), current: None, next: None, media: None,
+                paused: true, volume: 100.0, muted: false,
+            }),
             id: Cell::new(0),
             closed: Cell::new(false),
             timer: RefCell::new(None),
             syncing: Cell::new(false),
             scrub: Cell::new(None),
+            seek_pointer_x: Cell::new(None),
+            preview,
             volume_drag: Cell::new(false),
             last_interaction: Cell::new(Instant::now()),
-            area, header, status, revealer, panel, seek, time, play, mute, volume, fullscreen,
+            area, header, status, revealer, panel, seek, time, play, previous, next,
+            playlist_toggle, playlist_panel, playlist_view: playlist_view.clone(),
+            playlist_selection, playlist_names, mute, volume, fullscreen,
+        });
+        let weak = Rc::downgrade(&player);
+        playlist_view.connect_activate(move |_, index| {
+            if let Some(player) = weak.upgrade() {
+                let path = player.state.borrow().playlist.get(index as usize).cloned();
+                if let Some(path) = path {
+                    player.request(path);
+                }
+            }
         });
         player.connect(window, &surface);
         player.sync_controls();
@@ -292,6 +420,11 @@ impl Player {
         self.add_action(&actions, "volume-up", |p| p.change_volume(p.volume.value() + 5.0));
         self.add_action(&actions, "volume-down", |p| p.change_volume(p.volume.value() - 5.0));
         self.add_action(&actions, "mute", |p| p.command(&[cstr!("cycle"), cstr!("mute")]));
+        self.add_action(&actions, "previous", |p| p.navigate(false));
+        self.add_action(&actions, "next", |p| p.navigate(true));
+        self.add_action(&actions, "playlist", |p| {
+            p.playlist_toggle.set_active(!p.playlist_toggle.is_active());
+        });
         self.add_action(&actions, "fullscreen", |p| p.toggle_fullscreen());
         self.add_action(&actions, "exit-fullscreen", |p| {
             if let Some(window) = p.window.upgrade() {
@@ -299,8 +432,13 @@ impl Player {
             }
         });
         self.play.set_action_name(Some("player.play-pause"));
+        self.previous.set_action_name(Some("player.previous"));
+        self.next.set_action_name(Some("player.next"));
         self.mute.set_action_name(Some("player.mute"));
         self.fullscreen.set_action_name(Some("player.fullscreen"));
+        self.playlist_toggle.bind_property("active", &self.playlist_panel, "reveal-child")
+            .sync_create()
+            .build();
 
         let weak = Rc::downgrade(self);
         window.connect_notify_local(Some("fullscreened"), move |window, _| {
@@ -338,10 +476,15 @@ impl Player {
         let tab = gtk::EventControllerKey::new();
         tab.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
-        tab.connect_key_pressed(move |_, key, _, _| {
-            if let Some(player) = weak.upgrade().filter(|_| {
-                matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab)
-            }) {
+        tab.connect_key_pressed(move |_, key, _, modifiers| {
+            let Some(player) = weak.upgrade() else { return glib::Propagation::Proceed };
+            // Scales and the playlist also bind Page Up/Down. Navigation wins in the player.
+            if matches!(key, gdk::Key::Page_Up | gdk::Key::Page_Down)
+                || (key == gdk::Key::Escape && player.preview.is_visible())
+            {
+                return player.key(key, modifiers);
+            }
+            if matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
                 if !player.revealer.reveals_child() {
                     player.reveal();
                     player.seek.grab_focus();
@@ -364,12 +507,14 @@ impl Player {
         window.add_controller(keys);
 
         self.connect_scrub();
+        self.connect_preview();
         let weak = Rc::downgrade(self);
         self.seek.connect_value_changed(move |scale| {
             if let Some(player) = weak.upgrade().filter(|p| !p.syncing.get()) {
                 player.reveal();
                 if player.scrub.get().is_some() {
                     player.show_time(scale.value());
+                    player.preview_scrub_value();
                 } else {
                     player.seek_to(scale.value());
                 }
@@ -431,6 +576,7 @@ impl Player {
                 gdk::EventType::TouchEnd => player.finish_scrub(),
                 gdk::EventType::TouchCancel => {
                     player.scrub.set(None);
+                    player.preview.dismiss();
                     player.sync_controls();
                 }
                 _ => {}
@@ -440,9 +586,12 @@ impl Player {
         self.seek.add_controller(events);
     }
 
-    fn begin_scrub(&self) {
+    fn begin_scrub(self: &Rc<Self>) {
         self.scrub.set(self.state.borrow().media.as_ref().map(|media| media.load_id));
         self.reveal();
+        if !self.preview.is_visible() {
+            self.preview_scrub_value();
+        }
     }
 
     fn finish_scrub(self: &Rc<Self>) {
@@ -452,8 +601,133 @@ impl Player {
         glib::idle_add_local_once(move || {
             if let Some(player) = weak.upgrade().filter(|p| session.is_some() && p.scrub.get() == session) {
                 player.scrub.set(None);
+                if player.seek_pointer_x.get().is_none() {
+                    player.preview.dismiss();
+                }
                 player.seek_to(player.seek.value());
                 player.sync_controls();
+            }
+        });
+    }
+
+    fn connect_preview(self: &Rc<Self>) {
+        let motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(self);
+        motion.connect_enter(move |_, x, _| {
+            if let Some(player) = weak.upgrade() {
+                player.preview_pointer(x);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        motion.connect_motion(move |_, x, _| {
+            if let Some(player) = weak.upgrade() {
+                player.preview_pointer(x);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            if let Some(player) = weak.upgrade() {
+                player.seek_pointer_x.set(None);
+                if player.scrub.get().is_none() {
+                    player.preview.dismiss();
+                }
+            }
+        });
+        self.seek.add_controller(motion);
+    }
+
+    fn preview_pointer(self: &Rc<Self>, x: f64) {
+        self.seek_pointer_x.set(Some(x));
+        if !self.seek.is_sensitive() {
+            return;
+        }
+        if self.scrub.get().is_some() {
+            self.show_preview(self.seek.value(), x);
+            return;
+        }
+        let range = self.seek.range_rect();
+        let width = f64::from(range.width());
+        if width <= 0.0 {
+            return;
+        }
+        let fraction = ((x - f64::from(range.x())) / width).clamp(0.0, 1.0);
+        self.show_preview(self.timeline_fraction(fraction) * self.seek.adjustment().upper(), x);
+    }
+
+    fn preview_scrub_value(self: &Rc<Self>) {
+        if !self.seek.is_sensitive() {
+            return;
+        }
+        let position = self.seek.value();
+        let range = self.seek.range_rect();
+        let fraction = self.timeline_fraction(position / self.seek.adjustment().upper());
+        let x = self.seek_pointer_x.get()
+            .unwrap_or(f64::from(range.x()) + f64::from(range.width()) * fraction);
+        self.show_preview(position, x);
+    }
+
+    fn timeline_fraction(&self, fraction: f64) -> f64 {
+        let rtl = self.seek.is_flippable() && self.seek.direction() == gtk::TextDirection::Rtl;
+        if self.seek.is_inverted() ^ rtl { 1.0 - fraction } else { fraction }
+    }
+
+    fn show_preview(self: &Rc<Self>, position: f64, x: f64) {
+        let target = self.state.borrow().media.as_ref().and_then(|media| {
+            if !media.ready || media.ended || media.trashed || media.seekable != Some(true) {
+                return None;
+            }
+            // The final bucket must start before EOF, including exact multiples of two seconds.
+            let seconds = position.min((media.duration? - 0.001).max(0.0)) as u64;
+            Some(PreviewKey { session: media.load_id, bucket: seconds / PREVIEW_BUCKET_SECONDS })
+        });
+        let Some(target) = target else { return };
+        let range = self.seek.range_rect();
+        self.preview.time.set_label(&crate::format_time(position as u64));
+        self.preview.popover.set_pointing_to(Some(&gdk::Rectangle::new(
+            x.clamp(0.0, f64::from(self.seek.width().max(0))) as i32, range.y(), 1, 1,
+        )));
+        if !self.preview.is_visible() {
+            self.preview.popover.popup();
+        }
+        self.reveal();
+        if self.preview.request.replace(Some(target)) == Some(target) {
+            return;
+        }
+        self.preview.clear_image();
+        self.preview.cancel_timer();
+        let weak = Rc::downgrade(self);
+        self.preview.timer.replace(Some(glib::timeout_add_local_once(PREVIEW_DELAY, move || {
+            if let Some(player) = weak.upgrade() {
+                let _ = player.preview.timer.take();
+                player.fetch_preview();
+            }
+        })));
+    }
+
+    fn fetch_preview(self: &Rc<Self>) {
+        if self.preview.busy.get() || self.preview.timer.borrow().is_some() || self.closed.get() {
+            return;
+        }
+        let Some(target) = self.preview.request.get() else { return };
+        let source = self.state.borrow().media.as_ref().and_then(|media| {
+            (media.load_id == target.session && !media.ended && !media.trashed)
+                .then(|| (media.path.clone(), media.stamp))
+        });
+        let Some((path, stamp)) = source else { return };
+        self.preview.busy.set(true);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let frame = gio::spawn_blocking(move || seek_frame(&path, stamp, target.bucket))
+                .await
+                .ok()
+                .flatten();
+            let Some(player) = weak.upgrade() else { return };
+            player.preview.busy.set(false);
+            if player.preview.request.get() == Some(target) {
+                player.preview.cancel_timer();
+                player.preview.picture.set_paintable(frame.as_ref());
+            } else {
+                player.fetch_preview();
             }
         });
     }
@@ -473,6 +747,13 @@ impl Player {
             gdk::Key::space if !focus.as_ref().is_some_and(|widget| widget.is::<gtk::Button>()) => "play-pause",
             gdk::Key::f | gdk::Key::F => "fullscreen",
             gdk::Key::m | gdk::Key::M => "mute",
+            gdk::Key::l | gdk::Key::L => "playlist",
+            gdk::Key::n | gdk::Key::N | gdk::Key::Page_Down => "next",
+            gdk::Key::p | gdk::Key::P | gdk::Key::Page_Up => "previous",
+            gdk::Key::Escape if self.preview.is_visible() => {
+                self.preview.dismiss();
+                return glib::Propagation::Stop;
+            }
             gdk::Key::Escape if window.is_fullscreen() => "exit-fullscreen",
             gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
                 if !focus.as_ref().is_some_and(|widget| widget.is::<gtk::Scale>()) => match key {
@@ -533,6 +814,8 @@ impl Player {
     }
 
     fn release(&self) {
+        self.preview.dismiss();
+        self.seek_pointer_x.set(None);
         if let Some(timer) = self.timer.borrow_mut().take() {
             timer.remove();
         }
@@ -550,14 +833,69 @@ impl Player {
         drop(self.engine.borrow_mut().take());
     }
 
+    fn open_from_grid(&self, grid: &gtk::GridView, path: PathBuf) {
+        let mut paths: Vec<_> = grid.model().into_iter().flat_map(|model| {
+            (0..model.n_items()).filter_map(move |index| {
+                let item = model.item(index).and_downcast::<gtk::StringObject>()?;
+                let path = PathBuf::from(item.string().as_str());
+                (kind_of(&path) == Some(Kind::Video)).then_some(path)
+            })
+        }).collect();
+        if !paths.contains(&path) {
+            paths.push(path.clone());
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.playlist = paths;
+            state.current = state.playlist.iter().position(|item| item == &path);
+        }
+        self.refresh_playlist();
+        self.request(path);
+    }
+
+    fn refresh_playlist(&self) {
+        {
+            let state = self.state.borrow();
+            let names: Vec<_> = state.playlist.iter().map(|path| video_name(path)).collect();
+            let names: Vec<_> = names.iter().map(|name| name.as_ref()).collect();
+            self.playlist_names.splice(0, self.playlist_names.n_items(), &names);
+        }
+        self.sync_playlist();
+    }
+
+    fn sync_playlist(&self) {
+        let (current, has_previous, has_next) = {
+            let state = self.state.borrow();
+            (state.current, state.neighbor(false).is_some(), state.neighbor(true).is_some())
+        };
+        let selected = current.map_or(gtk::INVALID_LIST_POSITION, |index| index as u32);
+        if self.playlist_selection.selected() != selected {
+            self.playlist_selection.set_selected(selected);
+            if current.is_some() {
+                self.playlist_view.scroll_to(selected, gtk::ListScrollFlags::empty(), None);
+            }
+        }
+        self.previous.set_sensitive(has_previous);
+        self.next.set_sensitive(has_next);
+    }
+
+    fn navigate(&self, forward: bool) {
+        let path = self.state.borrow().neighbor(forward).cloned();
+        if let Some(path) = path {
+            self.request(path);
+        }
+    }
+
     fn request(&self, path: PathBuf) {
         self.read_events();
         let mut state = self.state.borrow_mut();
         let already_open = state.media.as_ref().is_some_and(|media| {
             media.path == path && !media.ended && !media.trashed
         });
+        state.current = state.playlist.iter().position(|item| item == &path);
         state.next = (!already_open).then_some(path);
         drop(state);
+        self.sync_playlist();
         self.start_next();
     }
 
@@ -574,13 +912,15 @@ impl Player {
             return;
         }
         let Some(path) = state.next.take() else { return };
+        state.current = state.playlist.iter().position(|item| item == &path);
         self.set_title(&path);
         self.set_status("Loading video…");
+        // The scrub thumb is uncommitted. Checkpoint the last observed playback position.
+        self.scrub.set(None);
         if let Some(mut old) = state.media.take() {
             self.checkpoint(&mut old, true);
             engine.unobserve(old.load_id);
         }
-        self.scrub.set(None);
         let stamp = FileStamp::read(&path);
         let resume = stamp.and_then(|stamp| {
             self.db_result(self.db.resume_position(&path, stamp)).flatten()
@@ -603,7 +943,9 @@ impl Player {
             }
         }
         drop(state);
+        self.preview.dismiss();
         self.reveal();
+        self.sync_playlist();
         self.sync_controls();
     }
 
@@ -710,6 +1052,7 @@ impl Player {
                 }
             }
             Event::End(entry, reason) if media.entry == Some(entry) => {
+                let eof = matches!(reason, EndReason::Eof);
                 let position = media.seek.as_ref().map(|seek| seek.target).or(media.time);
                 match reason {
                     EndReason::Eof if media.ready && position.zip(media.duration)
@@ -726,6 +1069,9 @@ impl Player {
                 }
                 media.ended = true;
                 self.scrub.set(None);
+                if eof && !self.closed.get() && state.next.is_none() {
+                    state.next = state.neighbor(true).cloned();
+                }
             }
             Event::Shutdown | Event::Overflow => {
                 media.ended = true;
@@ -811,7 +1157,7 @@ impl Player {
         let state = self.state.borrow();
         let playing = !state.paused && state.media.as_ref().is_some_and(|m| m.ready && !m.ended);
         self.revealer.set_reveal_child(!window.is_fullscreen() || !playing || controls_focused
-            || self.scrub.get().is_some() || self.volume_drag.get()
+            || self.scrub.get().is_some() || self.volume_drag.get() || self.preview.is_visible()
             || self.last_interaction.get().elapsed() < OVERLAY_TIMEOUT);
         drop(state);
         self.sync_controls();
@@ -882,6 +1228,10 @@ impl Player {
             button_label(&self.mute, "audio-volume-muted-symbolic", "Unmute (M)");
         } else {
             button_label(&self.mute, "audio-volume-high-symbolic", "Mute (M)");
+        }
+        drop(state);
+        if !can_seek {
+            self.preview.dismiss();
         }
         self.syncing.set(false);
     }
@@ -986,7 +1336,7 @@ impl Player {
 
     fn set_title(&self, path: &Path) {
         if let Some(window) = self.window.upgrade() {
-            window.set_title(Some(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()));
+            window.set_title(Some(&video_name(path)));
         }
     }
 
@@ -994,6 +1344,129 @@ impl Player {
         self.status.set_label(message);
         self.status.set_visible(!message.is_empty());
     }
+}
+
+fn video_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewKey {
+    session: u64,
+    bucket: u64,
+}
+
+struct SeekPreview {
+    popover: gtk::Popover,
+    picture: gtk::Picture,
+    time: gtk::Label,
+    request: Cell<Option<PreviewKey>>,
+    timer: RefCell<Option<glib::SourceId>>,
+    busy: Cell<bool>,
+}
+
+impl SeekPreview {
+    fn new(seek: &gtk::Scale) -> Self {
+        let picture = gtk::Picture::builder()
+            .width_request(160)
+            .height_request(90)
+            .content_fit(gtk::ContentFit::Contain)
+            .build();
+        let time = gtk::Label::new(None);
+        time.add_css_class("numeric");
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        content.append(&picture);
+        content.append(&time);
+        let popover = gtk::Popover::builder()
+            .autohide(false)
+            .can_target(false)
+            .position(gtk::PositionType::Top)
+            .child(&content)
+            .build();
+        popover.set_parent(seek);
+        Self {
+            popover, picture, time,
+            request: Cell::new(None),
+            timer: RefCell::new(None),
+            busy: Cell::new(false),
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        self.popover.is_visible()
+    }
+
+    fn cancel_timer(&self) {
+        if let Some(timer) = self.timer.take() {
+            timer.remove();
+        }
+    }
+
+    fn clear_image(&self) {
+        self.picture.set_paintable(None::<&gdk::Texture>);
+    }
+
+    fn dismiss(&self) {
+        if self.is_visible() {
+            self.popover.popdown();
+        }
+        self.request.set(None);
+        self.cancel_timer();
+        self.clear_image();
+    }
+}
+
+impl Drop for SeekPreview {
+    fn drop(&mut self) {
+        self.cancel_timer();
+        if self.popover.parent().is_some() {
+            self.popover.unparent();
+        }
+    }
+}
+
+fn seek_frame(path: &Path, stamp: Option<FileStamp>, bucket: u64) -> Option<gdk::Texture> {
+    // The player can close and reopen before a worker exits. Serialize FFmpeg across windows too.
+    static FFMPEG: Mutex<()> = Mutex::new(());
+    let metadata = fs::metadata(path).ok()?;
+    if stamp.is_none() || FileStamp::read(path) != stamp {
+        return None;
+    }
+    let mut hash = DefaultHasher::new();
+    path.hash(&mut hash);
+    metadata.len().hash(&mut hash);
+    metadata.modified().ok()?.hash(&mut hash);
+    let dir = glib::user_cache_dir().join("media-manager").join("seek")
+        .join(format!("{:016x}", hash.finish()));
+    let cached = dir.join(format!("{bucket}.jpg"));
+    if let Ok(texture) = gdk::Texture::from_filename(&cached) {
+        return Some(texture);
+    }
+
+    let _ffmpeg = FFMPEG.lock().ok()?;
+    let start = (bucket * PREVIEW_BUCKET_SECONDS).to_string();
+    let output = Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-ss", &start, "-i"])
+        .arg(path)
+        .args([
+            "-map", "0:V:0", "-frames:v", "1", "-vf", "scale=160:-2",
+            "-c:v", "mjpeg", "-threads", "1", "-f", "image2pipe", "pipe:1",
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() || FileStamp::read(path) != stamp {
+        return None;
+    }
+    let bytes = glib::Bytes::from_owned(output.stdout);
+    let texture = gdk::Texture::from_bytes(&bytes).ok()?;
+    if fs::create_dir_all(&dir).is_ok() {
+        let temporary = dir.join(format!(".{bucket}-{}.jpg", std::process::id()));
+        if fs::write(&temporary, bytes.as_ref()).and_then(|()| fs::rename(&temporary, &cached)).is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+    }
+    Some(texture)
 }
 
 fn scale(max: f64, label: &str) -> gtk::Scale {

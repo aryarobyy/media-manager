@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use gtk::{gdk, gio, glib, prelude::*};
+use gtk::{gdk, glib, prelude::*};
 
 use crate::{scan, thumb};
 
@@ -26,6 +26,8 @@ pub struct Grid {
 struct Previews {
     active: RefCell<Option<Preview>>,
     durations: RefCell<HashMap<String, i64>>,
+    metas: RefCell<HashMap<String, thumb::VideoMeta>>,
+    meta_epoch: Cell<u64>,
 }
 
 struct Preview {
@@ -93,12 +95,14 @@ struct Tile {
     generation: Cell<u64>,
     hover_timer: RefCell<Option<glib::SourceId>>,
     menu: glib::WeakRef<gtk::Popover>,
+    container: gtk::Box,
     thumbnail: gtk::Picture,
     video: gtk::Picture,
     placeholder: gtk::Image,
     caption: gtk::Label,
     badge: gtk::Box,
     duration: gtk::Label,
+    resolution: gtk::Label,
 }
 
 impl Tile {
@@ -161,9 +165,23 @@ impl Tile {
             .visible(false)
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
+        duration.set_single_line_mode(true);
+        duration.add_css_class("video-duration");
         badge.append(&play);
         badge.append(&duration);
         frame.add_overlay(&badge);
+
+        let resolution = gtk::Label::builder()
+            .can_target(false)
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Start)
+            .visible(false)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        resolution.set_single_line_mode(true);
+        resolution.add_css_class("video-badge");
+        resolution.add_css_class("video-resolution");
+        frame.add_overlay(&resolution);
 
         let caption = gtk::Label::new(None);
         caption.add_css_class("media-caption");
@@ -181,12 +199,14 @@ impl Tile {
             generation: Cell::new(0),
             hover_timer: RefCell::new(None),
             menu: glib::WeakRef::new(),
+            container: tile.clone(),
             thumbnail,
             video,
             placeholder,
             caption,
             badge,
             duration,
+            resolution,
         });
         (widgets, tile, frame)
     }
@@ -201,7 +221,26 @@ impl Tile {
         self.duration.set_visible(duration.is_some());
     }
 
-    fn bind(self: &Rc<Self>, item: &gtk::ListItem, previews: &Previews) {
+    fn set_resolution(&self, text: Option<&str>) {
+        self.resolution.set_label(text.unwrap_or(""));
+        self.resolution.set_visible(text.is_some());
+    }
+
+    fn apply_meta(&self, name: &str, meta: &thumb::VideoMeta, hover_duration: Option<i64>) {
+        if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
+            let formatted = crate::format_time(meta.duration_secs as u64);
+            self.duration.set_label(&formatted);
+            self.duration.set_visible(true);
+        } else {
+            self.set_duration(hover_duration);
+        }
+        let res = format_resolution_badge(meta.width, meta.height);
+        self.set_resolution(res.as_deref());
+        let tooltip = format_video_tooltip(name, meta, hover_duration);
+        self.container.set_tooltip_text(Some(&tooltip));
+    }
+
+    fn bind(self: &Rc<Self>, item: &gtk::ListItem, previews: &Rc<Previews>) {
         let Some(value) = item.item().and_downcast::<gtk::StringObject>() else {
             return;
         };
@@ -218,7 +257,7 @@ impl Tile {
             |name| name.to_string_lossy().into_owned(),
         );
         self.caption.set_label(&name);
-        self.caption.set_tooltip_text(Some(&name));
+        self.container.set_tooltip_text(Some(&name));
         let media_kind = if is_video { "Video" } else { "Photo" };
         item.set_accessible_label(&format!("{name}, {media_kind}"));
 
@@ -229,7 +268,39 @@ impl Tile {
         }));
         self.placeholder.set_visible(true);
         self.badge.set_visible(is_video);
-        self.set_duration(previews.durations.borrow().get(&path_str).copied());
+        self.set_resolution(None);
+
+        if is_video {
+            let cached_meta = previews.metas.borrow().get(&path_str).cloned();
+            let hover_duration = previews.durations.borrow().get(&path_str).copied();
+            if let Some(meta) = cached_meta {
+                self.apply_meta(&name, &meta, hover_duration);
+            } else {
+                self.set_duration(hover_duration);
+                let weak = Rc::downgrade(self);
+                let weak_previews = Rc::downgrade(previews);
+                let expected_path = path_str.clone();
+                let meta_name = name;
+                let epoch = previews.meta_epoch.get();
+                thumb::request_meta(path.clone(), move |meta| {
+                    let (Some(tile), Some(meta)) = (weak.upgrade(), meta) else {
+                        return;
+                    };
+                    let mut hover_duration = None;
+                    if let Some(previews) = weak_previews.upgrade() {
+                        if previews.meta_epoch.get() == epoch {
+                            previews.metas.borrow_mut().insert(expected_path.clone(), meta.clone());
+                            hover_duration = previews.durations.borrow().get(&expected_path).copied();
+                        }
+                    }
+                    if tile.matches(&expected_path, generation) {
+                        tile.apply_meta(&meta_name, &meta, hover_duration);
+                    }
+                });
+            }
+        } else {
+            self.set_duration(None);
+        }
 
         if let Some(kind) = kind {
             let weak = Rc::downgrade(self);
@@ -238,7 +309,7 @@ impl Tile {
                     return;
                 };
                 if tile.matches(&path_str, generation) {
-                    if let Ok(texture) = gdk::Texture::from_file(&gio::File::for_path(path)) {
+                    if let Ok(texture) = gdk::Texture::from_filename(path) {
                         tile.thumbnail.set_paintable(Some(&texture));
                         tile.thumbnail.set_visible(true);
                         tile.placeholder.set_visible(false);
@@ -274,8 +345,9 @@ impl Tile {
         self.placeholder.set_visible(false);
         self.badge.set_visible(false);
         self.set_duration(None);
+        self.set_resolution(None);
         self.caption.set_label("");
-        self.caption.set_tooltip_text(None);
+        self.container.set_tooltip_text(None);
         item.set_accessible_label("");
     }
 
@@ -358,6 +430,60 @@ fn animations_enabled(widget: &impl IsA<gtk::Widget>) -> bool {
 
 fn format_duration(microseconds: i64) -> String {
     crate::format_time((microseconds.max(0) / 1_000_000) as u64)
+}
+
+fn format_resolution_badge(width: u32, height: u32) -> Option<String> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let short = width.min(height);
+    let long = width.max(height);
+    let label = if long >= 7680 || short >= 4320 {
+        "8K".to_owned()
+    } else if long >= 3840 || short >= 2160 {
+        "4K".to_owned()
+    } else if long >= 2560 || short >= 1440 {
+        "1440p".to_owned()
+    } else if long >= 1920 || short >= 1080 {
+        "1080p".to_owned()
+    } else if long >= 1280 || short >= 720 {
+        "720p".to_owned()
+    } else if short >= 480 {
+        "480p".to_owned()
+    } else if short >= 360 {
+        "360p".to_owned()
+    } else {
+        format!("{short}p")
+    };
+    Some(label)
+}
+
+fn format_video_tooltip(
+    name: &str,
+    meta: &thumb::VideoMeta,
+    hover_duration: Option<i64>,
+) -> String {
+    let mut details = Vec::new();
+    if meta.width > 0 && meta.height > 0 {
+        if let Some(badge) = format_resolution_badge(meta.width, meta.height) {
+            details.push(format!("{}×{} ({badge})", meta.width, meta.height));
+        } else {
+            details.push(format!("{}×{}", meta.width, meta.height));
+        }
+    }
+    if !meta.codec.is_empty() {
+        details.push(meta.codec.clone());
+    }
+    if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
+        details.push(crate::format_time(meta.duration_secs as u64));
+    } else if let Some(us) = hover_duration {
+        details.push(format_duration(us));
+    }
+    if details.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}\n{}", details.join(" • "))
+    }
 }
 
 fn in_active_window(widget: &impl IsA<gtk::Widget>) -> bool {
@@ -528,7 +654,11 @@ pub fn build(on_menu: MenuFn, open_video: VideoFn, feedback: crate::ops::Feedbac
         view,
         model,
         selection,
-        clear_durations: Rc::new(move || previews.durations.borrow_mut().clear()),
+        clear_durations: Rc::new(move || {
+            previews.durations.borrow_mut().clear();
+            previews.metas.borrow_mut().clear();
+            previews.meta_epoch.set(previews.meta_epoch.get().wrapping_add(1));
+        }),
         cancel_hover,
     }
 }

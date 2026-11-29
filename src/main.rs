@@ -117,6 +117,7 @@ fn main() {
         .application_id("id.local.MediaManager")
         .build();
     app.connect_startup(|_| {
+        gtk::Window::set_default_icon_name("id.local.MediaManager");
         mpv::use_numeric_c_locale();
         let provider = gtk::CssProvider::new();
         provider.load_from_string(include_str!("style.css"));

@@ -1,5 +1,31 @@
 # Media Manager
 
+## Install (Ubuntu/Debian)
+
+Untuk Ubuntu 24.04+, Debian 13, Linux Mint 22, dan Pop!_OS 24.04, unduh `.deb` yang sesuai dengan arsitektur sistem dari [Releases](https://github.com/aryarobyy/media-manager/releases). Klik dua kali file tersebut, atau jalankan perintah ini dari folder unduhan:
+
+```bash
+sudo apt install ./media-manager_*.deb
+```
+
+Buka **Media Manager** dari menu aplikasi. Untuk mencopotnya:
+
+```bash
+sudo apt remove media-manager
+```
+
+### Build .deb sendiri
+
+Di Ubuntu, pasang dependensi build di bagian [Development](#development), lalu jalankan dari root repo:
+
+```bash
+./packaging/build-deb.sh
+```
+
+Paket `.deb` akan dibuat di `target/deb/`.
+
+## Fitur
+
 Aplikasi manajemen foto & video native Linux (Rust + GTK4 + libadwaita).
 
 - Grid thumbnail foto & video dari folder (rekursif), zoom ukuran tile
@@ -11,11 +37,13 @@ Aplikasi manajemen foto & video native Linux (Rust + GTK4 + libadwaita).
 
 Rencana lanjutan ada di [FEATURES.md](FEATURES.md), [UI.md](UI.md), dan [PLAYER.md](PLAYER.md).
 
-## Kebutuhan
+## Development
+
+### Kebutuhan
 
 GTK ≥ 4.12, libadwaita ≥ 1.5, libmpv (mpv ≥ 0.37), ffmpeg, Rust stable.
 
-### Ubuntu 24.04 / Debian 13
+#### Ubuntu 24.04 / Debian 13
 
 ```bash
 sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
@@ -23,7 +51,7 @@ sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev \
   gstreamer1.0-libav libmpv-dev ffmpeg
 ```
 
-### Fedora 40+
+#### Fedora 40+
 
 ```bash
 sudo dnf install gcc pkgconf gtk4-devel libadwaita-devel mpv-libs-devel ffmpeg \
@@ -32,19 +60,19 @@ sudo dnf install gcc pkgconf gtk4-devel libadwaita-devel mpv-libs-devel ffmpeg \
 
 (`ffmpeg` dan `gstreamer1-libav` dari RPM Fusion.)
 
-### Arch
+#### Arch
 
 ```bash
 sudo pacman -S base-devel gtk4 libadwaita mpv ffmpeg gst-plugins-good gst-plugins-bad gst-libav
 ```
 
-### Rust
+#### Rust
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```
 
-## Build & jalankan
+### Build & jalankan
 
 ```bash
 cargo build --release
@@ -52,6 +80,8 @@ cargo build --release
 ```
 
 Argumen folder opsional; default ke folder Pictures. Test: `cargo test`.
+
+`check.sh` sinkron ke VM build (`VM=user@host ./check.sh`), lalu `cargo build` + `cargo test` di sana dan menampilkan error saja.
 
 Data tersimpan di:
 - Database album/tag/posisi resume: `~/.local/share/media-manager/db.sqlite`
@@ -79,7 +109,3 @@ MM_MPV_OPTS="vd-lavc-dr=no" ./target/release/media-manager   # opsi mpv tambahan
 ```
 
 Status: di VM tanpa GPU (Xvfb + llvmpipe) render video belum konsisten; belum diuji di mesin dengan GPU.
-
-## Development
-
-`check.sh` sinkron ke VM build (`VM=user@host ./check.sh`), lalu `cargo build` + `cargo test` di sana dan menampilkan error saja.

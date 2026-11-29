@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <clipPath id="frame-window-clip">
+      <rect x="18" y="36" width="92" height="52" rx="6"/>
+    </clipPath>
+  </defs>
+
+  <!-- Charcoal film-strip frame with bottom depth edge -->
+  <rect x="10" y="23" width="108" height="88" rx="14" fill="#241f31"/>
+  <rect x="10" y="18" width="108" height="88" rx="14" fill="#3d3846"/>
+
+  <!-- Top sprocket holes -->
+  <g fill="#deddda">
+    <rect x="18" y="23" width="12" height="8" rx="2.5"/>
+    <rect x="38" y="23" width="12" height="8" rx="2.5"/>
+    <rect x="58" y="23" width="12" height="8" rx="2.5"/>
+    <rect x="78" y="23" width="12" height="8" rx="2.5"/>
+    <rect x="98" y="23" width="12" height="8" rx="2.5"/>
+  </g>
+
+  <!-- Bottom sprocket holes -->
+  <g fill="#deddda">
+    <rect x="18" y="93" width="12" height="8" rx="2.5"/>
+    <rect x="38" y="93" width="12" height="8" rx="2.5"/>
+    <rect x="58" y="93" width="12" height="8" rx="2.5"/>
+    <rect x="78" y="93" width="12" height="8" rx="2.5"/>
+    <rect x="98" y="93" width="12" height="8" rx="2.5"/>
+  </g>
+
+  <!-- Bright landscape window -->
+  <g clip-path="url(#frame-window-clip)">
+    <rect x="18" y="36" width="92" height="52" fill="#3584e4"/>
+    <circle cx="90" cy="50" r="7.5" fill="#f6d32d"/>
+    <path d="M18 88 L18 67 Q42 52 72 74 L110 88 Z" fill="#33d17a"/>
+    <path d="M36 88 Q80 56 110 74 L110 88 Z" fill="#26a269"/>
+  </g>
+
+  <!-- Subtle centered white play triangle -->
+  <path d="M59 54 L73 62 L59 70 Z" fill="#ffffff" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+</svg>

@@ -249,8 +249,6 @@ type GlxGetProc = unsafe extern "C" fn(*const c_uchar) -> Option<GlProc>;
 type GetCurrentContext = unsafe extern "C" fn() -> *mut c_void;
 type GetInteger = unsafe extern "C" fn(u32, *mut c_int);
 type Finish = unsafe extern "C" fn();
-type BindFramebuffer = unsafe extern "C" fn(u32, u32);
-type ReadPixels = unsafe extern "C" fn(c_int, c_int, c_int, c_int, u32, u32, *mut c_void);
 
 #[derive(Debug)]
 enum GlBackend {
@@ -361,10 +359,10 @@ unsafe extern "C" fn get_gl_proc(data: *mut c_void, name: *const c_char) -> *mut
 struct Renderer {
     ctx: *mut RenderContext,
     gl_context: gdk::GLContext,
-    resolver: Box<GlResolver>,
+    // libmpv keeps the resolver pointer until the render context is freed.
+    _resolver: Box<GlResolver>,
     get_integer: GetInteger,
     finish: Finish,
-    read_pixel: bool,
     log_first_draw: Cell<bool>,
     log_first_frame: Cell<bool>,
 }
@@ -391,8 +389,7 @@ impl Renderer {
         let mut ctx = ptr::null_mut();
         check(unsafe { mpv_render_context_create(&mut ctx, handle, params.as_mut_ptr()) })?;
         Ok(Self {
-            ctx, gl_context, resolver, get_integer, finish,
-            read_pixel: std::env::var_os("MM_MPV_PIXEL").is_some(),
+            ctx, gl_context, _resolver: resolver, get_integer, finish,
             log_first_draw: Cell::new(debug),
             log_first_frame: Cell::new(debug),
         })
@@ -422,9 +419,6 @@ impl Renderer {
         ];
         check(unsafe { mpv_render_context_render(self.ctx, params.as_mut_ptr()) })?;
         unsafe { (self.finish)() };
-        if self.read_pixel {
-            self.log_center_pixel(&fbo);
-        }
         if self.log_first_draw.replace(false) {
             eprintln!("[media-manager/mpv] Rendered to GTK FBO {} ({width}x{height})", fbo.fbo);
         }
@@ -432,33 +426,6 @@ impl Renderer {
             eprintln!("[media-manager/mpv] Consumed the first frame update and rendered it");
         }
         Ok(())
-    }
-
-    fn log_center_pixel(&self, fbo: &OpenGlFbo) {
-        const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
-        const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
-        const GL_RGBA: u32 = 0x1908;
-        const GL_UNSIGNED_BYTE: u32 = 0x1401;
-
-        let (Some(bind), Some(read)) = (
-            self.resolver.resolve(cstr!("glBindFramebuffer")),
-            self.resolver.resolve(cstr!("glReadPixels")),
-        ) else {
-            eprintln!("[mm-pixel] Missing GL readback functions");
-            return;
-        };
-        let mut previous = 0;
-        let mut pixel = [0u8; 4];
-        unsafe {
-            let bind = std::mem::transmute::<GlProc, BindFramebuffer>(bind);
-            let read = std::mem::transmute::<GlProc, ReadPixels>(read);
-            (self.get_integer)(GL_READ_FRAMEBUFFER_BINDING, &mut previous);
-            // mpv can leave FBO 0 bound. Read GTK's texture explicitly.
-            bind(GL_READ_FRAMEBUFFER, fbo.fbo as u32);
-            read(fbo.w / 2, fbo.h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.as_mut_ptr().cast());
-            bind(GL_READ_FRAMEBUFFER, previous as u32);
-        }
-        eprintln!("[mm-pixel] GTK FBO {} {pixel:?}", fbo.fbo);
     }
 }
 
@@ -506,7 +473,7 @@ impl Mpv {
         };
         for (name, value) in [
             (cstr!("vo"), cstr!("libmpv")),
-            (cstr!("hwdec"), cstr!("no")),
+            (cstr!("hwdec"), cstr!("auto-safe")),
             // Decoder direct rendering into GL buffers yields black frames on EGL
             // (seen with Mesa llvmpipe); the extra copy is cheap.
             (cstr!("vd-lavc-dr"), cstr!("no")),

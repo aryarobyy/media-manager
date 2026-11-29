@@ -87,3 +87,11 @@ gridview.media-grid > child:selected .media-frame {
   background: rgba(0, 0, 0, 0.82);
   color: white;
 }
+
+.library-search {
+  min-width: 96px;
+}
+
+.library-loading {
+  padding: 16px;
+}

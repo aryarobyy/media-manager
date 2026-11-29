@@ -32,11 +32,7 @@ install -m 0755 -s "target/release/$package" "$stage/usr/bin/$package"
 install -m 0644 "data/$app_id.desktop" "$stage/usr/share/applications/$app_id.desktop"
 install -m 0644 "data/icons/$app_id.svg" "$stage/usr/share/icons/hicolor/scalable/apps/$app_id.svg"
 
-cat > "$stage/usr/share/doc/$package/copyright" <<'EOF'
-Media Manager
-Copyright: Media Manager contributors.
-The source tree does not specify a license.
-EOF
+install -m 0644 LICENSE "$stage/usr/share/doc/$package/copyright"
 
 cat > "$stage/DEBIAN/postinst" <<'EOF'
 #!/bin/sh

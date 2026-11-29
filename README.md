@@ -109,3 +109,7 @@ MM_MPV_OPTS="vd-lavc-dr=no" ./target/release/media-manager   # opsi mpv tambahan
 ```
 
 Status: di VM tanpa GPU (Xvfb + llvmpipe) render video belum konsisten; belum diuji di mesin dengan GPU.
+
+## Lisensi
+
+MIT, lihat [LICENSE](LICENSE).

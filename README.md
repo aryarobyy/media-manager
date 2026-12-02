@@ -2,6 +2,8 @@
 
 ## Install (Ubuntu/Debian)
 
+Panduan lengkap langkah demi langkah (install, cara pakai, shortcut, update, troubleshooting): **[PANDUAN.md](PANDUAN.md)**.
+
 Untuk Ubuntu 24.04+, Debian 13, Linux Mint 22, dan Pop!_OS 24.04, unduh `.deb` yang sesuai dengan arsitektur sistem dari [Releases](https://github.com/aryarobyy/media-manager/releases). Klik dua kali file tersebut, atau jalankan perintah ini dari folder unduhan:
 
 ```bash

@@ -8,7 +8,7 @@ use std::{
 
 use gtk::{gdk, glib, prelude::*};
 
-use crate::{scan, thumb};
+use crate::{activity::{self, Activity, Controls}, db::RecentPlay, scan, thumb};
 
 pub type MenuFn = Rc<dyn Fn(&gtk::Widget, PathBuf) -> Option<gtk::Popover>>;
 pub type VideoFn = Rc<dyn Fn(&gtk::GridView, PathBuf)>;
@@ -20,6 +20,7 @@ pub struct Grid {
     pub selection: gtk::SingleSelection,
     pub clear_durations: Rc<dyn Fn()>,
     pub cancel_hover: Rc<dyn Fn()>,
+    pub recent: Rc<RefCell<HashMap<String, RecentPlay>>>,
 }
 
 #[derive(Default)]
@@ -103,10 +104,14 @@ struct Tile {
     badge: gtk::Box,
     duration: gtk::Label,
     resolution: gtk::Label,
+    controls: Rc<Controls>,
+    hovered: Cell<bool>,
+    progress: gtk::ProgressBar,
+    recent: Cell<Option<RecentPlay>>,
 }
 
 impl Tile {
-    fn new(item: &gtk::ListItem) -> (Rc<Self>, gtk::Box, gtk::Overlay) {
+    fn new(item: &gtk::ListItem, activity: &Rc<Activity>) -> (Rc<Self>, gtk::Box, gtk::Overlay) {
         let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
         tile.add_css_class("media-tile");
         tile.set_halign(gtk::Align::Center);
@@ -183,6 +188,21 @@ impl Tile {
         resolution.add_css_class("video-resolution");
         frame.add_overlay(&resolution);
 
+        let progress = gtk::ProgressBar::builder()
+            .halign(gtk::Align::Fill)
+            .valign(gtk::Align::End)
+            .can_target(false)
+            .visible(false)
+            .accessible_role(gtk::AccessibleRole::Presentation)
+            .build();
+        progress.add_css_class("recent-progress");
+        frame.add_overlay(&progress);
+
+        let controls = Controls::new(activity, true);
+        controls.widget.set_halign(gtk::Align::Start);
+        controls.widget.set_valign(gtk::Align::Start);
+        frame.add_overlay(&controls.widget);
+
         let caption = gtk::Label::new(None);
         caption.add_css_class("media-caption");
         caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -207,6 +227,10 @@ impl Tile {
             badge,
             duration,
             resolution,
+            controls,
+            hovered: Cell::new(false),
+            progress,
+            recent: Cell::new(None),
         });
         (widgets, tile, frame)
     }
@@ -216,6 +240,9 @@ impl Tile {
     }
 
     fn set_duration(&self, duration: Option<i64>) {
+        if self.recent.get().is_some() {
+            return;
+        }
         let text = duration.map_or_else(String::new, format_duration);
         self.duration.set_label(&text);
         self.duration.set_visible(duration.is_some());
@@ -227,7 +254,7 @@ impl Tile {
     }
 
     fn apply_meta(&self, name: &str, meta: &thumb::VideoMeta, hover_duration: Option<i64>) {
-        if meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
+        if self.recent.get().is_none() && meta.duration_secs > 0.0 && meta.duration_secs.is_finite() {
             let formatted = crate::format_time(meta.duration_secs as u64);
             self.duration.set_label(&formatted);
             self.duration.set_visible(true);
@@ -237,10 +264,26 @@ impl Tile {
         let res = format_resolution_badge(meta.width, meta.height);
         self.set_resolution(res.as_deref());
         let tooltip = format_video_tooltip(name, meta, hover_duration);
+        self.set_tooltip(&tooltip);
+    }
+
+    fn set_tooltip(&self, summary: &str) {
+        let tooltip = match self.recent.get() {
+            Some(play) if play.finished => format!("{summary}\nWatched"),
+            Some(play) if play.duration_ms > 0 => format!(
+                "{summary}\nStopped at {} / {}",
+                format_position(play.position_ms), format_position(play.duration_ms),
+            ),
+            Some(play) => format!("{summary}\nStopped at {}", format_position(play.position_ms)),
+            None => summary.to_owned(),
+        };
         self.container.set_tooltip_text(Some(&tooltip));
     }
 
-    fn bind(self: &Rc<Self>, item: &gtk::ListItem, previews: &Rc<Previews>) {
+    fn bind(
+        self: &Rc<Self>, item: &gtk::ListItem, previews: &Rc<Previews>,
+        recent: &RefCell<HashMap<String, RecentPlay>>,
+    ) {
         let Some(value) = item.item().and_downcast::<gtk::StringObject>() else {
             return;
         };
@@ -251,13 +294,33 @@ impl Tile {
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         self.path.replace(Some(path_str.clone()));
+        self.controls.bind(Some(path.clone()));
+        let play = recent.borrow().get(&path_str).copied();
+        self.recent.set(play);
+        self.progress.set_visible(play.is_some());
+        if let Some(play) = play {
+            let fraction = if play.finished {
+                1.0
+            } else if play.duration_ms > 0 {
+                (play.position_ms as f64 / play.duration_ms as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.progress.set_fraction(fraction);
+            self.duration.set_label(&if play.finished {
+                "Watched".to_owned()
+            } else {
+                format_position(play.position_ms)
+            });
+            self.duration.set_visible(true);
+        }
 
         let name = path.file_name().map_or_else(
             || path_str.clone(),
             |name| name.to_string_lossy().into_owned(),
         );
         self.caption.set_label(&name);
-        self.container.set_tooltip_text(Some(&name));
+        self.set_tooltip(&name);
         let media_kind = if is_video { "Video" } else { "Photo" };
         item.set_accessible_label(&format!("{name}, {media_kind}"));
 
@@ -337,6 +400,10 @@ impl Tile {
     fn unbind(self: &Rc<Self>, item: &gtk::ListItem, previews: &Previews) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.path.replace(None);
+        self.recent.set(None);
+        self.progress.set_visible(false);
+        self.set_hovered(false);
+        self.controls.bind(None);
         self.cancel_hover(previews);
         self.close_menu();
         self.thumbnail.set_paintable(Option::<&gdk::Paintable>::None);
@@ -349,6 +416,11 @@ impl Tile {
         self.caption.set_label("");
         self.container.set_tooltip_text(None);
         item.set_accessible_label("");
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        self.hovered.set(hovered);
+        self.controls.set_hovered(hovered);
     }
 
     fn start_hover(self: &Rc<Self>, frame: &gtk::Overlay, previews: &Rc<Previews>) {
@@ -432,6 +504,10 @@ fn format_duration(microseconds: i64) -> String {
     crate::format_time((microseconds.max(0) / 1_000_000) as u64)
 }
 
+fn format_position(milliseconds: i64) -> String {
+    crate::format_time((milliseconds.max(0) / 1000) as u64)
+}
+
 fn format_resolution_badge(width: u32, height: u32) -> Option<String> {
     if width == 0 || height == 0 {
         return None;
@@ -490,7 +566,10 @@ fn in_active_window(widget: &impl IsA<gtk::Widget>) -> bool {
     widget.root().and_downcast::<gtk::Window>().is_some_and(|window| window.is_active())
 }
 
-pub fn build(on_menu: MenuFn, open_video: VideoFn, feedback: crate::ops::Feedback) -> Grid {
+pub fn build(
+    window: &adw::ApplicationWindow, on_menu: MenuFn, open_video: VideoFn,
+    feedback: crate::ops::Feedback, activity: &Rc<Activity>,
+) -> Grid {
     let model = gtk::StringList::new(&[]);
     let selection = gtk::SingleSelection::new(Some(model.clone()));
     selection.set_autoselect(false);
@@ -498,12 +577,35 @@ pub fn build(on_menu: MenuFn, open_video: VideoFn, feedback: crate::ops::Feedbac
     let factory = gtk::SignalListItemFactory::new();
     let tiles = Rc::new(RefCell::new(HashMap::<usize, Rc<Tile>>::new()));
     let previews = Rc::new(Previews::default());
+    let recent = Rc::new(RefCell::new(HashMap::new()));
 
     {
         let (tiles, previews, selection) = (tiles.clone(), previews.clone(), selection.downgrade());
+        let activity = activity.clone();
         factory.connect_setup(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-            let (tile, container, frame) = Tile::new(item);
+            let (tile, container, frame) = Tile::new(item, &activity);
+
+            let hover = gtk::EventControllerMotion::new();
+            let weak_tile = Rc::downgrade(&tile);
+            hover.connect_enter(move |_, _, _| {
+                if let Some(tile) = weak_tile.upgrade() {
+                    tile.set_hovered(true);
+                }
+            });
+            let weak_tile = Rc::downgrade(&tile);
+            hover.connect_leave(move |_| {
+                if let Some(tile) = weak_tile.upgrade() {
+                    tile.set_hovered(false);
+                }
+            });
+            let weak_tile = Rc::downgrade(&tile);
+            hover.connect_motion(move |_, _, _| {
+                if let Some(tile) = weak_tile.upgrade().filter(|tile| !tile.hovered.get()) {
+                    tile.set_hovered(true);
+                }
+            });
+            container.add_controller(hover);
 
             let motion = gtk::EventControllerMotion::new();
             let weak_tile = Rc::downgrade(&tile);
@@ -562,6 +664,7 @@ pub fn build(on_menu: MenuFn, open_video: VideoFn, feedback: crate::ops::Feedbac
             frame.connect_unmap(move |_| {
                 if let (Some(tile), Some(previews)) = (weak_tile.upgrade(), weak_previews.upgrade()) {
                     tile.cancel_hover(&previews);
+                    tile.set_hovered(false);
                     tile.close_menu();
                 }
             });
@@ -571,12 +674,12 @@ pub fn build(on_menu: MenuFn, open_video: VideoFn, feedback: crate::ops::Feedbac
     }
 
     {
-        let (tiles, previews) = (tiles.clone(), previews.clone());
+        let (tiles, previews, recent) = (tiles.clone(), previews.clone(), recent.clone());
         factory.connect_bind(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
             let tile = tiles.borrow().get(&(item.as_ptr() as usize)).cloned();
             if let Some(tile) = tile {
-                tile.bind(item, &previews);
+                tile.bind(item, &previews, &recent);
             }
         });
     }
@@ -607,6 +710,48 @@ pub fn build(on_menu: MenuFn, open_video: VideoFn, feedback: crate::ops::Feedbac
     view.set_min_columns(1);
     view.set_max_columns(16);
     view.set_single_click_activate(false);
+    {
+        let (tiles, weak_window, view, selection) =
+            (tiles.clone(), window.downgrade(), view.downgrade(), selection.downgrade());
+        let activity = activity.clone();
+        activity::connect_shortcuts(window, move |edit| {
+            let (Some(window), Some(view)) = (weak_window.upgrade(), view.upgrade()) else { return false };
+            if !view.is_mapped() {
+                return false;
+            }
+            let focus = gtk::prelude::GtkWindowExt::focus(&window);
+            if focus.as_ref().is_some_and(|focus| {
+                focus.is::<gtk::Editable>() || focus.ancestor(gtk::Popover::static_type()).is_some()
+            }) {
+                return false;
+            }
+            let tile = {
+                let tiles = tiles.borrow();
+                tiles.values().find(|tile| tile.hovered.get() && tile.container.is_mapped()
+                    && tile.path.borrow().is_some())
+                    .or_else(|| tiles.values().find(|tile| {
+                        focus.as_ref().is_some_and(|focus| tile.container.parent().is_some_and(|cell| {
+                            *focus == cell || focus.is_ancestor(&cell)
+                        }))
+                    }))
+                    .cloned()
+            };
+            if let Some(tile) = tile {
+                return tile.controls.edit(edit);
+            }
+            if focus.as_ref().is_some_and(|focus| {
+                focus == view.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&view)
+            }) {
+                if let Some(item) = selection.upgrade().and_then(|selection| selection.selected_item())
+                    .and_downcast::<gtk::StringObject>()
+                {
+                    activity.edit(PathBuf::from(item.string().as_str()), edit);
+                    return true;
+                }
+            }
+            false
+        });
+    }
     let cancel_hover: Rc<dyn Fn()> = {
         let (tiles, previews) = (tiles.clone(), previews.clone());
         Rc::new(move || {
@@ -654,6 +799,7 @@ pub fn build(on_menu: MenuFn, open_video: VideoFn, feedback: crate::ops::Feedbac
         view,
         model,
         selection,
+        recent,
         clear_durations: Rc::new(move || {
             previews.durations.borrow_mut().clear();
             previews.metas.borrow_mut().clear();

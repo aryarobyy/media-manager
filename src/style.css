@@ -66,6 +66,44 @@ gridview.media-grid > child:selected .media-frame {
   font-weight: bold;
 }
 
+.item-meta button {
+  min-width: 24px;
+  min-height: 26px;
+  padding: 0;
+}
+
+.tile-meta {
+  margin: 5px;
+}
+
+.tile-meta button {
+  min-width: 19px;
+  min-height: 22px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.84);
+  color: white;
+}
+
+.tile-meta button:hover {
+  background: rgba(65, 65, 65, 0.95);
+}
+
+.recent-progress trough,
+.recent-progress progress {
+  min-height: 3px;
+  min-width: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.recent-progress trough {
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.recent-progress progress {
+  background: @accent_bg_color;
+}
+
 .player-surface {
   background: black;
 }

@@ -1,3 +1,4 @@
+mod activity;
 mod db;
 mod fsops;
 mod grid;
@@ -28,6 +29,9 @@ enum Source {
     Empty,
     Album(String),
     Tag(String),
+    Favorites,
+    TopRated,
+    Recent,
 }
 
 impl Source {
@@ -37,6 +41,9 @@ impl Source {
             Self::Month(month) => month.title(),
             Self::Empty => "Library".to_owned(),
             Self::Album(name) | Self::Tag(name) => name.clone(),
+            Self::Favorites => "Favorites".to_owned(),
+            Self::TopRated => "Top rated".to_owned(),
+            Self::Recent => "Recently played".to_owned(),
         }
     }
 
@@ -64,6 +71,24 @@ impl Source {
                 icon: "edit-tag-symbolic",
                 title: "No items with this tag",
                 description: "Select an item and choose Add tag from its menu.",
+                action: None,
+            },
+            Self::Favorites => Status {
+                icon: "emblem-favorite-symbolic",
+                title: "No favorites yet",
+                description: "Use the heart button or press H on an item.",
+                action: None,
+            },
+            Self::TopRated => Status {
+                icon: "starred-symbolic",
+                title: "No top-rated items yet",
+                description: "Rate an item four or five stars to see it here.",
+                action: None,
+            },
+            Self::Recent => Status {
+                icon: "document-open-recent-symbolic",
+                title: "No recently played videos",
+                description: "Videos you play will appear here.",
                 action: None,
             },
         }
@@ -244,6 +269,26 @@ fn build_ui(
 
     // The grid needs the menu callback before its model and the refresh callback exist.
     let refresh_slot = Rc::new(RefCell::new(None::<Refresh>));
+    let state_slot = Rc::new(RefCell::new(std::rc::Weak::<Library>::new()));
+    let activity = {
+        let state = state_slot.clone();
+        activity::Activity::new(feedback.clone(), move |change| {
+            let Some(state) = state.borrow().upgrade() else { return };
+            let reload = match (&*state.source.borrow(), change) {
+                (Source::Favorites, activity::Change::Meta { before, after }) => {
+                    before.favorite != after.favorite
+                }
+                (Source::TopRated, activity::Change::Meta { before, after }) => {
+                    before.rating != after.rating && before.rating.max(after.rating) >= activity::TOP_RATING
+                }
+                (Source::Recent, activity::Change::Recent) => true,
+                _ => false,
+            };
+            if reload {
+                state.load_source();
+            }
+        })
+    };
     let menus = Rc::new(ops::ItemMenu::default());
     let path_changed: ops::PathChanged = {
         let playback = playback.clone();
@@ -253,23 +298,27 @@ fn build_ui(
         let (slot, menus, feedback) = (refresh_slot.clone(), menus.clone(), feedback.clone());
         let show_toast = show_toast.clone();
         let path_changed = path_changed.clone();
+        let activity = activity.clone();
         Rc::new(move |anchor, path| {
             let refresh = slot.borrow().clone()?;
             ops::show_menu(
                 anchor, path, refresh, feedback.clone(), path_changed.clone(),
-                show_toast.clone(), &menus,
+                show_toast.clone(), &menus, &activity,
             )
         })
     };
     let open_video: grid::VideoFn = {
         let (window, db, feedback) = (window.downgrade(), db.clone(), feedback.clone());
+        let (activity, state) = (activity.clone(), state_slot.clone());
         Rc::new(move |grid, path| {
             if let Some(window) = window.upgrade() {
-                playback.open(&window, grid, db.clone(), feedback.clone(), path);
+                let recent = state.borrow().upgrade()
+                    .is_some_and(|state| *state.source.borrow() == Source::Recent);
+                playback.open(&window, grid, db.clone(), feedback.clone(), &activity, path, recent);
             }
         })
     };
-    let grid = grid::build(on_menu.clone(), open_video, feedback.clone());
+    let grid = grid::build(&window, on_menu.clone(), open_video, feedback.clone(), &activity);
     let cancel_hover = grid.cancel_hover.clone();
     window.connect_is_active_notify(move |window| {
         if !window.is_active() {
@@ -370,7 +419,9 @@ fn build_ui(
         dropdown: dropdown.downgrade(), search: search.downgrade(),
         model: grid.model.downgrade(), selection: grid.selection.downgrade(),
         clear_durations: grid.clear_durations.clone(),
+        recent: grid.recent.clone(),
     });
+    *state_slot.borrow_mut() = Rc::downgrade(&state);
 
     *refresh_slot.borrow_mut() = Some({
         let state = Rc::downgrade(&state);
@@ -652,6 +703,10 @@ fn rebuild_sidebar(
         }
     };
 
+    add_row("Collections", None, true);
+    for source in [Source::Favorites, Source::TopRated, Source::Recent] {
+        add_row(&source.title(), Some(source), true);
+    }
     add_row("Folder", None, true);
     for folder in folders {
         add_row(&folder_name(&folder.path), Some(Source::Folder(folder.path.clone())), true);
@@ -758,6 +813,7 @@ struct Library {
     model: glib::WeakRef<gtk::StringList>,
     selection: glib::WeakRef<gtk::SingleSelection>,
     clear_durations: Rc<dyn Fn()>,
+    recent: Rc<RefCell<HashMap<String, db::RecentPlay>>>,
 }
 
 impl Library {
@@ -894,6 +950,7 @@ impl Library {
         let generation = self.render_generation.get() + 1;
         self.render_generation.set(generation);
         self.clear_grid();
+        self.recent.replace(loaded.recent.clone());
         let filter = match dropdown.selected() {
             1 => Some(scan::Kind::Image),
             2 => Some(scan::Kind::Video),
@@ -1080,6 +1137,7 @@ impl Catalog {
 struct Loaded {
     source: Source,
     items: rusqlite::Result<Vec<SearchItem>>,
+    recent: HashMap<String, db::RecentPlay>,
 }
 
 struct SearchItem {
@@ -1152,14 +1210,29 @@ fn load_library(
             SearchItem::new(&path, scan::kind_of(&path), index.get(&path))
         }).collect()
     };
+    let mut recent = HashMap::new();
     let items = match &source {
         Source::Folder(path) => Ok(indexed(catalog.media.get(path))),
         Source::Month(month) => Ok(indexed(catalog.timeline.get(month))),
         Source::Album(name) => db.album_items(name).map(collection),
         Source::Tag(name) => db.tag_items(name).map(collection),
+        Source::Favorites => db.favorites().map(collection),
+        Source::TopRated => db.rated_at_least(activity::TOP_RATING).map(collection),
+        Source::Recent => db.recent_plays().map(|plays| {
+            plays.into_iter().filter_map(|(path, play)| {
+                if scan::kind_of(&path) != Some(scan::Kind::Video)
+                    || db::FileStamp::read(&path) != Some(play.stamp)
+                {
+                    return None;
+                }
+                let item = SearchItem::new(&path, Some(scan::Kind::Video), index.get(&path));
+                recent.insert(item.path.clone(), play);
+                Some(item)
+            }).collect()
+        }),
         Source::Empty => Ok(Vec::new()),
     };
-    Ok((catalog, Loaded { source, items }, albums, tags))
+    Ok((catalog, Loaded { source, items, recent }, albums, tags))
 }
 
 struct MonitorMove {

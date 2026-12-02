@@ -8,14 +8,15 @@ use std::{
     process::{Command, Stdio},
     rc::{Rc, Weak},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::{
-    db::{Db, FileStamp},
+    activity::{self, Activity, Controls},
+    db::{Db, FileStamp, RecentPlay},
     mpv::{self, cstr, EndReason, Event, Mpv, Property},
     ops::Feedback,
     scan::{kind_of, Kind},
@@ -40,11 +41,13 @@ impl LibraryPlayer {
         grid: &gtk::GridView,
         db: Rc<Db>,
         feedback: Feedback,
+        activity: &Rc<Activity>,
         path: PathBuf,
+        recent: bool,
     ) {
         let current = self.player.borrow().upgrade().filter(|player| !player.closed.get());
         if let (Some(window), Some(player)) = (self.window.upgrade(), current) {
-            player.open_from_grid(grid, path);
+            player.open_from_grid(grid, path, recent);
             window.present();
             return;
         }
@@ -61,7 +64,7 @@ impl LibraryPlayer {
             .width_request(360)
             .height_request(240)
             .build();
-        let player = Player::new(&window, db, feedback);
+        let player = Player::new(&window, db, feedback, activity);
         let weak_grid = grid.downgrade();
         window.connect_close_request({
             let player = player.clone();
@@ -76,7 +79,7 @@ impl LibraryPlayer {
         });
         self.window.set(Some(&window));
         self.player.replace(Rc::downgrade(&player));
-        player.open_from_grid(grid, path);
+        player.open_from_grid(grid, path, recent);
         window.present();
         player.area.grab_focus();
     }
@@ -119,6 +122,7 @@ impl LibraryPlayer {
                 media.path = path.to_path_buf();
                 media.stamp = stamps.filter(|(before, _)| Some(*before) == media.stamp)
                     .map(|(_, after)| after);
+                media.recent_saved = None;
                 player.set_title(path);
             } else {
                 media.trashed = true;
@@ -131,6 +135,7 @@ impl LibraryPlayer {
         }
         if media_changed {
             player.preview.dismiss();
+            player.item_controls.bind(destination.map(Path::to_path_buf));
         }
     }
 }
@@ -146,12 +151,16 @@ struct Media {
     ended: bool,
     trashed: bool,
     resume: Option<f64>,
+    resume_from_recent: bool,
     time: Option<f64>,
     duration: Option<f64>,
     seekable: Option<bool>,
     seek: Option<Seek>,
     last_saved: Option<i64>,
     last_checkpoint: Instant,
+    last_observed_time: Option<f64>,
+    last_observed_duration: Option<f64>,
+    recent_saved: Option<(i64, i64)>,
 }
 
 struct Seek {
@@ -191,6 +200,8 @@ struct Player {
     window: glib::WeakRef<adw::Window>,
     db: Rc<Db>,
     feedback: Feedback,
+    activity: Rc<Activity>,
+    recent_playlist: Cell<bool>,
     engine: RefCell<Option<Mpv>>,
     state: RefCell<State>,
     id: Cell<u64>,
@@ -220,10 +231,11 @@ struct Player {
     mute: gtk::Button,
     volume: gtk::Scale,
     fullscreen: gtk::Button,
+    item_controls: Rc<Controls>,
 }
 
 impl Player {
-    fn new(window: &adw::Window, db: Rc<Db>, feedback: Feedback) -> Rc<Self> {
+    fn new(window: &adw::Window, db: Rc<Db>, feedback: Feedback, activity: &Rc<Activity>) -> Rc<Self> {
         let header = adw::HeaderBar::new();
         let title = adw::WindowTitle::new("", "");
         window.bind_property("title", &title, "title").sync_create().build();
@@ -291,7 +303,12 @@ impl Player {
         row.append(&fullscreen);
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
         panel.add_css_class("player-controls");
-        panel.append(&seek);
+        let item_controls = Controls::new(activity, false);
+        let timeline_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        seek.set_hexpand(true);
+        timeline_row.append(&seek);
+        timeline_row.append(&item_controls.widget);
+        panel.append(&timeline_row);
         panel.append(&row);
         let revealer = gtk::Revealer::new();
         revealer.set_valign(gtk::Align::End);
@@ -352,6 +369,8 @@ impl Player {
 
         let player = Rc::new(Self {
             window: window.downgrade(), db, feedback,
+            activity: activity.clone(),
+            recent_playlist: Cell::new(false),
             engine: RefCell::new(None),
             state: RefCell::new(State {
                 playlist: Vec::new(), current: None, next: None, media: None,
@@ -368,7 +387,7 @@ impl Player {
             last_interaction: Cell::new(Instant::now()),
             area, header, status, revealer, panel, seek, time, play, previous, next,
             playlist_toggle, playlist_panel, playlist_view: playlist_view.clone(),
-            playlist_selection, playlist_names, mute, volume, fullscreen,
+            playlist_selection, playlist_names, mute, volume, fullscreen, item_controls,
         });
         let weak = Rc::downgrade(&player);
         playlist_view.connect_activate(move |_, index| {
@@ -505,6 +524,17 @@ impl Player {
             weak.upgrade().map_or(glib::Propagation::Proceed, |player| player.key(key, modifiers))
         });
         window.add_controller(keys);
+        let weak = Rc::downgrade(self);
+        activity::connect_shortcuts(window, move |edit| {
+            weak.upgrade().is_some_and(|player| {
+                if player.item_controls.edit(edit) {
+                    player.reveal();
+                    true
+                } else {
+                    false
+                }
+            })
+        });
 
         self.connect_scrub();
         self.connect_preview();
@@ -829,11 +859,13 @@ impl Player {
         }
         self.scrub.set(None);
         self.volume_drag.set(false);
+        self.item_controls.bind(None);
         // Renderer::drop makes its own GL context current before freeing it.
         drop(self.engine.borrow_mut().take());
     }
 
-    fn open_from_grid(&self, grid: &gtk::GridView, path: PathBuf) {
+    fn open_from_grid(&self, grid: &gtk::GridView, path: PathBuf, recent: bool) {
+        self.recent_playlist.set(recent);
         let mut paths: Vec<_> = grid.model().into_iter().flat_map(|model| {
             (0..model.n_items()).filter_map(move |index| {
                 let item = model.item(index).and_downcast::<gtk::StringObject>()?;
@@ -922,19 +954,33 @@ impl Player {
             engine.unobserve(old.load_id);
         }
         let stamp = FileStamp::read(&path);
-        let resume = stamp.and_then(|stamp| {
+        let saved_resume = stamp.and_then(|stamp| {
             self.db_result(self.db.resume_position(&path, stamp)).flatten()
-                .map(|ms| ms as f64 / 1000.0)
         });
+        let recent = stamp.filter(|_| self.recent_playlist.get()).and_then(|stamp| {
+            self.activity.pending_play(&path, stamp)
+                .or_else(|| self.db.recent_play_of(&path).map_err(|error| {
+                    eprintln!("Could not read recent playback for {}: {error}", path.display());
+                }).ok().flatten())
+                .filter(|play| play.stamp == stamp)
+        });
+        let resume_ms = recent.map_or(saved_resume, |play| {
+            (!play.finished && play.position_ms >= 5000)
+                .then_some(play.position_ms)
+        });
+        let resume = resume_ms.map(|ms| ms as f64 / 1000.0);
         let load_id = self.next_id();
         state.paused = true;
+        let controls_path = path.clone();
         match engine.load(load_id, &path) {
             Ok(()) => {
                 state.media = Some(Media {
                     path, stamp, load_id, resume,
+                    resume_from_recent: recent.is_some(),
                     entry: None, loaded: None, started: false, ready: false, ended: false,
                     trashed: false, time: None, duration: None, seekable: None, seek: None,
-                    last_saved: resume.map(milliseconds), last_checkpoint: Instant::now(),
+                    last_saved: saved_resume, last_checkpoint: Instant::now(),
+                    last_observed_time: None, last_observed_duration: None, recent_saved: None,
                 });
             }
             Err(error) => {
@@ -942,7 +988,9 @@ impl Player {
                 self.set_status(&format!("Could not open video: {error}"));
             }
         }
+        let controls_path = state.media.as_ref().map(|_| controls_path);
         drop(state);
+        self.item_controls.bind(controls_path);
         self.preview.dismiss();
         self.reveal();
         self.sync_playlist();
@@ -1015,11 +1063,20 @@ impl Player {
                 match property {
                     Property::Time => {
                         media.time = value.filter(|value| *value >= 0.0);
+                        // Keep the last committed position if playback closes during a seek.
+                        if media.seek.is_none() && media.time.is_some() {
+                            media.last_observed_time = media.time;
+                        }
                         if let Some(seek) = media.seek.as_mut() {
                             seek.observed_position = seek.seeking && media.time.is_some();
                         }
                     }
-                    Property::Duration => media.duration = value.filter(|value| *value > 0.0),
+                    Property::Duration => {
+                        media.duration = value.filter(|value| *value > 0.0);
+                        if media.duration.is_some() {
+                            media.last_observed_duration = media.duration;
+                        }
+                    }
                     Property::Seekable => media.seekable = value.map(|value| value != 0.0),
                     _ => {}
                 }
@@ -1054,10 +1111,11 @@ impl Player {
             Event::End(entry, reason) if media.entry == Some(entry) => {
                 let eof = matches!(reason, EndReason::Eof);
                 let position = media.seek.as_ref().map(|seek| seek.target).or(media.time);
+                let finished = eof && media.ready && position.zip(media.duration)
+                    .map_or(true, |(position, duration)| duration - position <= 5.0);
+                self.checkpoint_recent(media, true, finished);
                 match reason {
-                    EndReason::Eof if media.ready && position.zip(media.duration)
-                        .map_or(true, |(position, duration)| duration - position <= 5.0) =>
-                    {
+                    EndReason::Eof if finished => {
                         self.clear_resume(media);
                         self.set_status("End of video");
                     }
@@ -1074,6 +1132,7 @@ impl Player {
                 }
             }
             Event::Shutdown | Event::Overflow => {
+                self.checkpoint_recent(media, true, false);
                 media.ended = true;
                 let _ = self.send(0, &[cstr!("stop")]);
                 self.set_status("Playback was interrupted");
@@ -1105,13 +1164,16 @@ impl Player {
                 if resume {
                     self.begin_seek(media, 0.0, false);
                 }
+            } else if media.time.is_some() {
+                media.last_observed_time = media.time;
             }
             if resume {
                 self.start_playback(media);
             }
         } else if !media.ready {
             let resume = media.resume.filter(|target| {
-                media.duration.is_some_and(|duration| duration - target > 5.0)
+                let margin = if media.resume_from_recent { 0.0 } else { 5.0 };
+                media.duration.is_some_and(|duration| duration - target > margin)
             });
             if media.resume.is_some() && media.seekable != Some(false)
                 && loaded.elapsed() < RESUME_TIMEOUT
@@ -1136,6 +1198,7 @@ impl Player {
             self.set_status(&format!("Could not start playback: {error}"));
         } else {
             self.set_status("");
+            self.checkpoint_recent(media, false, false);
         }
     }
 
@@ -1164,6 +1227,7 @@ impl Player {
     }
 
     fn checkpoint(&self, media: &mut Media, leaving: bool) {
+        self.checkpoint_recent(media, leaving, false);
         if !media.ready || media.ended || media.seek.is_some() || self.scrub.get() == Some(media.load_id) {
             return;
         }
@@ -1182,6 +1246,29 @@ impl Player {
             media.last_saved = Some(position);
             media.last_checkpoint = Instant::now();
         }
+    }
+
+    fn checkpoint_recent(&self, media: &mut Media, leaving: bool, finished: bool) {
+        if !media.ready || media.ended || media.trashed
+            || !leaving && (media.seek.is_some() || self.scrub.get() == Some(media.load_id))
+        {
+            return;
+        }
+        let Some(stamp) = media.stamp else { return };
+        let duration_ms = media.last_observed_duration.map_or(0, milliseconds);
+        let mut position_ms = media.last_observed_time.map_or(0, milliseconds);
+        if duration_ms > 0 {
+            position_ms = if finished { duration_ms } else { position_ms.min(duration_ms) };
+        }
+        if !finished && media.recent_saved == Some((position_ms, duration_ms)) {
+            return;
+        }
+        let last_played_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as i64);
+        self.activity.record(media.path.clone(), RecentPlay {
+            stamp, last_played_ms, position_ms, duration_ms, finished,
+        });
+        media.recent_saved = Some((position_ms, duration_ms));
     }
 
     fn clear_resume(&self, media: &Media) -> bool {

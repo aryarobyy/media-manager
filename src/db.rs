@@ -1,4 +1,4 @@
-use rusqlite::{ffi, params, Connection, Error, OptionalExtension, Result};
+use rusqlite::{ffi, params, Connection, Error, OptionalExtension, Result, Transaction, TransactionBehavior};
 use std::collections::HashMap;
 use std::os::unix::{
     ffi::{OsStrExt, OsStringExt},
@@ -19,6 +19,35 @@ pub struct PathSnapshot {
     albums: Vec<String>,
     tags: Vec<String>,
     resume: Option<(i64, i64, FileStamp)>,
+    meta: ItemMeta,
+    recent: Option<RecentPlay>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemMeta {
+    pub favorite: bool,
+    pub rating: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecentPlay {
+    pub stamp: FileStamp,
+    pub last_played_ms: i64,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub finished: bool,
+}
+
+impl RecentPlay {
+    fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> Result<Self> {
+        Ok(Self {
+            stamp: FileStamp { size: row.get(offset)?, mtime_ns: row.get(offset + 1)? },
+            last_played_ms: row.get(offset + 2)?,
+            position_ms: row.get(offset + 3)?,
+            duration_ms: row.get(offset + 4)?,
+            finished: row.get(offset + 5)?,
+        })
+    }
 }
 
 fn folder_key(path: &Path) -> &[u8] {
@@ -111,6 +140,21 @@ impl Db {
                  file_size INTEGER NOT NULL,
                  mtime_ns INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS item_meta (
+                 path TEXT PRIMARY KEY NOT NULL,
+                 favorite INTEGER NOT NULL DEFAULT 0 CHECK (favorite IN (0, 1)),
+                 rating INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5)
+             );
+             CREATE TABLE IF NOT EXISTS recent_plays (
+                 path TEXT PRIMARY KEY NOT NULL,
+                 file_size INTEGER NOT NULL,
+                 mtime_ns INTEGER NOT NULL,
+                 last_played_ms INTEGER NOT NULL,
+                 position_ms INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 finished INTEGER NOT NULL CHECK (finished IN (0, 1))
+             );
+             CREATE INDEX IF NOT EXISTS recent_plays_order ON recent_plays (last_played_ms DESC);
              CREATE TABLE IF NOT EXISTS library_folders (
                  path BLOB PRIMARY KEY NOT NULL,
                  recursive INTEGER NOT NULL
@@ -305,6 +349,99 @@ impl Db {
         rows.collect()
     }
 
+    pub fn set_rating(&self, path: &Path, rating: u8) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO item_meta (path, rating) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET rating = excluded.rating",
+            params![&*path.to_string_lossy(), rating],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_favorite(&self, path: &Path, favorite: bool) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO item_meta (path, favorite) VALUES (?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET favorite = excluded.favorite",
+            params![&*path.to_string_lossy(), favorite],
+        )?;
+        Ok(())
+    }
+
+    pub fn meta_of(&self, path: &Path) -> Result<ItemMeta> {
+        Ok(self.0.query_row(
+            "SELECT favorite, rating FROM item_meta WHERE path = ?1",
+            [&*path.to_string_lossy()],
+            |row| Ok(ItemMeta { favorite: row.get(0)?, rating: row.get(1)? }),
+        ).optional()?.unwrap_or_default())
+    }
+
+    pub fn favorites(&self) -> Result<Vec<PathBuf>> {
+        let mut statement = self.0.prepare("SELECT path FROM item_meta WHERE favorite = 1 ORDER BY path")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        rows.collect()
+    }
+
+    pub fn rated_at_least(&self, rating: u8) -> Result<Vec<PathBuf>> {
+        let mut statement = self.0.prepare(
+            "SELECT path FROM item_meta WHERE rating >= ?1 ORDER BY rating DESC, path",
+        )?;
+        let rows = statement.query_map([rating], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        rows.collect()
+    }
+
+    pub fn recent_plays(&self) -> Result<Vec<(PathBuf, RecentPlay)>> {
+        let mut statement = self.0.prepare(
+            "SELECT path, file_size, mtime_ns, last_played_ms, position_ms, duration_ms, finished
+             FROM recent_plays ORDER BY last_played_ms DESC, rowid DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((PathBuf::from(row.get::<_, String>(0)?), RecentPlay::from_row(row, 1)?))
+        })?;
+        rows.collect()
+    }
+
+    pub fn recent_play_of(&self, path: &Path) -> Result<Option<RecentPlay>> {
+        self.0.query_row(
+            "SELECT file_size, mtime_ns, last_played_ms, position_ms, duration_ms, finished
+             FROM recent_plays WHERE path = ?1",
+            [&*path.to_string_lossy()],
+            |row| RecentPlay::from_row(row, 0),
+        ).optional()
+    }
+
+    pub fn save_recent_play(&self, path: &Path, play: RecentPlay) -> Result<bool> {
+        let transaction = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        // Serialize with path migration and trash, then check that this playback still owns the file.
+        if FileStamp::read(path) != Some(play.stamp) {
+            return Ok(false);
+        }
+        Self::upsert_recent(&transaction, &path.to_string_lossy(), play)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    fn upsert_recent(connection: &Connection, path: &str, play: RecentPlay) -> Result<()> {
+        connection.execute(
+            "INSERT INTO recent_plays
+                 (path, file_size, mtime_ns, last_played_ms, position_ms, duration_ms, finished)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO UPDATE SET
+                 file_size = excluded.file_size, mtime_ns = excluded.mtime_ns,
+                 last_played_ms = excluded.last_played_ms, position_ms = excluded.position_ms,
+                 duration_ms = excluded.duration_ms, finished = excluded.finished",
+            params![path, play.stamp.size, play.stamp.mtime_ns, play.last_played_ms,
+                play.position_ms, play.duration_ms, play.finished],
+        )?;
+        connection.execute(
+            "DELETE FROM recent_plays WHERE rowid IN (
+                 SELECT rowid FROM recent_plays ORDER BY last_played_ms DESC, rowid DESC
+                 LIMIT -1 OFFSET 200
+             )",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn resume_position(&self, path: &Path, stamp: FileStamp) -> Result<Option<i64>> {
         self.0.query_row(
             "SELECT position_ms FROM playback_resume
@@ -337,7 +474,7 @@ impl Db {
         Ok(())
     }
 
-    /// Keeps album/tag membership and transfers a matching resume record after rename/move.
+    /// Keeps item metadata and transfers playback records with a matching file stamp.
     pub fn rename_path(
         &self, old: &Path, new: &Path, stamps: Option<(FileStamp, FileStamp)>,
     ) -> Result<()> {
@@ -357,14 +494,17 @@ impl Db {
         )?;
         transaction.execute("DELETE FROM album_items WHERE path = ?1", [&*old])?;
         transaction.execute("DELETE FROM item_tags WHERE path = ?1", [&*old])?;
-        if let Some((before, after)) = stamps {
-            transaction.execute(
-                "UPDATE OR REPLACE playback_resume SET path = ?1, file_size = ?2, mtime_ns = ?3
-                 WHERE path = ?4 AND file_size = ?5 AND mtime_ns = ?6",
-                params![&*new, after.size, after.mtime_ns, &*old, before.size, before.mtime_ns],
-            )?;
+        transaction.execute("UPDATE OR REPLACE item_meta SET path = ?1 WHERE path = ?2", [&*new, &*old])?;
+        for table in ["playback_resume", "recent_plays"] {
+            if let Some((before, after)) = stamps {
+                transaction.execute(
+                    &format!("UPDATE OR REPLACE {table} SET path = ?1, file_size = ?2, mtime_ns = ?3
+                              WHERE path = ?4 AND file_size = ?5 AND mtime_ns = ?6"),
+                    params![&*new, after.size, after.mtime_ns, &*old, before.size, before.mtime_ns],
+                )?;
+            }
+            transaction.execute(&format!("DELETE FROM {table} WHERE path = ?1"), [&*old])?;
         }
-        transaction.execute("DELETE FROM playback_resume WHERE path = ?1", [&*old])?;
         transaction.commit()
     }
 
@@ -381,7 +521,9 @@ impl Db {
             let mut statement = transaction.prepare(
                 "SELECT path FROM album_items WHERE path >= ?1 AND path < ?2
                  UNION SELECT path FROM item_tags WHERE path >= ?1 AND path < ?2
-                 UNION SELECT path FROM playback_resume WHERE path >= ?1 AND path < ?2",
+                 UNION SELECT path FROM playback_resume WHERE path >= ?1 AND path < ?2
+                 UNION SELECT path FROM item_meta WHERE path >= ?1 AND path < ?2
+                 UNION SELECT path FROM recent_plays WHERE path >= ?1 AND path < ?2",
             )?;
             let rows = statement.query_map([&old, &end], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>>>()?
@@ -401,11 +543,13 @@ impl Db {
                 [&old, &end],
             )?;
         }
-        transaction.execute(
-            "UPDATE OR REPLACE playback_resume SET path = ?3 || substr(path, length(?1) + 1)
-             WHERE path >= ?1 AND path < ?2",
-            [&old, &end, &new],
-        )?;
+        for table in ["playback_resume", "item_meta", "recent_plays"] {
+            transaction.execute(
+                &format!("UPDATE OR REPLACE {table} SET path = ?3 || substr(path, length(?1) + 1)
+                          WHERE path >= ?1 AND path < ?2"),
+                [&old, &end, &new],
+            )?;
+        }
         transaction.commit()?;
         Ok(paths.into_iter().filter_map(|path| {
             let destination = format!("{new}{}", path.strip_prefix(old.as_str())?);
@@ -428,7 +572,9 @@ impl Db {
                 mtime_ns: row.get(3)?,
             })),
         ).optional()?;
-        Ok(PathSnapshot { albums, tags, resume })
+        let meta = self.meta_of(path)?;
+        let recent = self.recent_play_of(path)?;
+        Ok(PathSnapshot { albums, tags, resume, meta, recent })
     }
 
     pub fn restore_path(
@@ -449,6 +595,13 @@ impl Db {
                 [&*path, tag.as_str()],
             )?;
         }
+        if snapshot.meta != ItemMeta::default() {
+            transaction.execute(
+                "INSERT INTO item_meta (path, favorite, rating) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(path) DO UPDATE SET favorite = excluded.favorite, rating = excluded.rating",
+                params![&*path, snapshot.meta.favorite, snapshot.meta.rating],
+            )?;
+        }
         if let (Some((position, duration, saved)), Some((before, after))) = (snapshot.resume, stamps) {
             if saved == before {
                 transaction.execute(
@@ -461,17 +614,24 @@ impl Db {
                 )?;
             }
         }
+        if let (Some(play), Some((before, after))) = (snapshot.recent, stamps) {
+            if play.stamp == before {
+                Self::upsert_recent(&transaction, &path, RecentPlay { stamp: after, ..play })?;
+            }
+        }
         transaction.commit()
     }
 
-    /// After trash.
-    pub fn forget_path(&self, path: &Path) -> Result<()> {
+    /// Takes the Undo snapshot and removes the rows together after trash.
+    pub fn forget_path(&self, path: &Path) -> Result<PathSnapshot> {
+        let transaction = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        let snapshot = self.snapshot_path(path)?;
         let path = path.to_string_lossy();
-        let transaction = self.0.unchecked_transaction()?;
-        transaction.execute("DELETE FROM album_items WHERE path = ?1", [&*path])?;
-        transaction.execute("DELETE FROM item_tags WHERE path = ?1", [&*path])?;
-        transaction.execute("DELETE FROM playback_resume WHERE path = ?1", [&*path])?;
-        transaction.commit()
+        for table in ["album_items", "item_tags", "playback_resume", "item_meta", "recent_plays"] {
+            transaction.execute(&format!("DELETE FROM {table} WHERE path = ?1"), [&*path])?;
+        }
+        transaction.commit()?;
+        Ok(snapshot)
     }
 }
 
@@ -519,12 +679,19 @@ mod tests {
         db.add_tag(&clip, "Family")?;
         db.add_tag(neighbor, "Archive")?;
         db.save_resume(&clip, stamp, 10_000, 30_000)?;
+        db.set_rating(&clip, 4)?;
+        let play = RecentPlay {
+            stamp, last_played_ms: 1000, position_ms: 10_000, duration_ms: 30_000, finished: false,
+        };
+        Db::upsert_recent(&db.0, &clip.to_string_lossy(), play)?;
 
         assert_eq!(db.rename_directory(old, new)?, [(clip.clone(), destination.clone())]);
         assert_eq!(db.album_items("Trips")?, [destination.clone()]);
         assert_eq!(db.tags_of(&destination)?, ["Family"]);
         assert_eq!(db.tags_of(neighbor)?, ["Archive"]);
         assert_eq!(db.resume_position(&destination, stamp)?, Some(10_000));
+        assert_eq!(db.rated_at_least(4)?, [destination.clone()]);
+        assert_eq!(db.recent_plays()?, [(destination, play)]);
         assert!(db.tags_of(&clip)?.is_empty());
         Ok(())
     }
@@ -541,8 +708,7 @@ mod tests {
         db.save_resume(path, before, 10_000, 30_000)?;
         assert_eq!(db.tags_by_path()?.get(path).unwrap(), &["Family".to_owned()]);
 
-        let snapshot = db.snapshot_path(path)?;
-        db.forget_path(path)?;
+        let snapshot = db.forget_path(path)?;
         db.delete_album("Removed")?;
         db.restore_path(path, &snapshot, Some((before, after)))?;
         assert_eq!(db.album_items("Weekend")?, [path.to_owned()]);
@@ -597,6 +763,109 @@ mod tests {
         assert!(db.tag_items("red")?.is_empty());
         assert!(db.tags()?.is_empty());
         assert_eq!(db.albums()?, ["z"]);
+        Ok(())
+    }
+
+    #[test]
+    fn favorites_and_ratings_round_trip_through_rename_and_undo() -> Result<()> {
+        let db = Db::open(Path::new(":memory:"))?;
+        let old = Path::new("/old.jpg");
+        let new = Path::new("/new.jpg");
+        let meta = ItemMeta { favorite: true, rating: 5 };
+        assert_eq!(db.meta_of(old)?, ItemMeta::default());
+        db.set_favorite(old, true)?;
+        db.set_rating(old, 5)?;
+        assert!(db.set_rating(old, 6).is_err());
+        assert_eq!(db.meta_of(old)?, meta);
+        assert_eq!(db.favorites()?, [old.to_owned()]);
+        assert_eq!(db.rated_at_least(4)?, [old.to_owned()]);
+
+        db.rename_path(old, new, None)?;
+        assert_eq!(db.meta_of(old)?, ItemMeta::default());
+        assert_eq!(db.meta_of(new)?, meta);
+        let snapshot = db.forget_path(new)?;
+        assert_eq!(db.meta_of(new)?, ItemMeta::default());
+        assert!(db.favorites()?.is_empty());
+        assert!(db.rated_at_least(4)?.is_empty());
+        db.restore_path(new, &snapshot, None)?;
+        assert_eq!(db.meta_of(new)?, meta);
+        db.set_favorite(new, false)?;
+        assert_eq!(db.meta_of(new)?, ItemMeta { favorite: false, ..meta });
+        db.set_rating(new, 0)?;
+        assert_eq!(db.meta_of(new)?, ItemMeta::default());
+        Ok(())
+    }
+
+    #[test]
+    fn recent_play_upsert_preserves_short_positions_and_records_finished() -> Result<()> {
+        let db = Db::open(Path::new(":memory:"))?;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let stamp = FileStamp::read(&path).expect("manifest file stamp");
+        let play = RecentPlay {
+            stamp, last_played_ms: 1000, position_ms: 1234, duration_ms: 4000, finished: false,
+        };
+        assert!(db.save_recent_play(&path, play)?);
+        assert_eq!(db.recent_play_of(&path)?, Some(play));
+        assert_eq!(db.resume_position(&path, stamp)?, None);
+        let finished = RecentPlay {
+            last_played_ms: 4000, position_ms: play.duration_ms, finished: true, ..play
+        };
+        assert!(db.save_recent_play(&path, finished)?);
+        let stale = RecentPlay {
+            stamp: FileStamp { size: stamp.size + 1, ..stamp }, ..play
+        };
+        assert!(!db.save_recent_play(&path, stale)?);
+        assert_eq!(db.recent_plays()?, [(path, finished)]);
+        Ok(())
+    }
+
+    #[test]
+    fn recently_played_orders_upserts_and_prunes_to_200() -> Result<()> {
+        let db = Db::open(Path::new(":memory:"))?;
+        let play = RecentPlay {
+            stamp: FileStamp { size: 100, mtime_ns: 1 },
+            last_played_ms: 0, position_ms: 1500, duration_ms: 30_000, finished: false,
+        };
+        for time in 0..200 {
+            let path = format!("/clip-{time}.mp4");
+            Db::upsert_recent(&db.0, &path, RecentPlay { last_played_ms: time, ..play })?;
+        }
+        Db::upsert_recent(&db.0, "/clip-0.mp4", RecentPlay { last_played_ms: 200, ..play })?;
+        Db::upsert_recent(&db.0, "/clip-200.mp4", RecentPlay { last_played_ms: 201, ..play })?;
+        let plays = db.recent_plays()?;
+        assert_eq!(plays.len(), 200);
+        assert_eq!(plays[0].0.as_path(), Path::new("/clip-200.mp4"));
+        assert_eq!(plays[1].0.as_path(), Path::new("/clip-0.mp4"));
+        assert_eq!(plays[199].0.as_path(), Path::new("/clip-2.mp4"));
+        assert!(plays.windows(2).all(|pair| pair[0].1.last_played_ms > pair[1].1.last_played_ms));
+        assert_eq!(db.recent_play_of(Path::new("/clip-1.mp4"))?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn recent_plays_follow_file_moves_and_restore_only_matching_stamps() -> Result<()> {
+        let db = Db::open(Path::new(":memory:"))?;
+        let old = Path::new("/old.mp4");
+        let new = Path::new("/new.mp4");
+        let before = FileStamp { size: 100, mtime_ns: 1 };
+        let after = FileStamp { mtime_ns: 2, ..before };
+        let restored = FileStamp { mtime_ns: 3, ..before };
+        let play = RecentPlay {
+            stamp: before, last_played_ms: 1000, position_ms: 3000, duration_ms: 3000, finished: true,
+        };
+        Db::upsert_recent(&db.0, &old.to_string_lossy(), play)?;
+        db.rename_path(old, new, Some((before, after)))?;
+        assert_eq!(db.recent_play_of(old)?, None);
+        assert_eq!(db.recent_play_of(new)?, Some(RecentPlay { stamp: after, ..play }));
+
+        let snapshot = db.forget_path(new)?;
+        assert!(db.recent_plays()?.is_empty());
+        db.restore_path(new, &snapshot, Some((before, restored)))?;
+        assert_eq!(db.recent_play_of(new)?, None);
+        db.restore_path(new, &snapshot, Some((after, restored)))?;
+        assert_eq!(db.recent_play_of(new)?, Some(RecentPlay { stamp: restored, ..play }));
+        db.rename_path(new, old, Some((before, after)))?;
+        assert!(db.recent_plays()?.is_empty());
         Ok(())
     }
 

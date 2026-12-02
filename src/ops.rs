@@ -11,7 +11,7 @@ use std::{
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::{db::{Db, FileStamp, PathSnapshot}, fsops, scan};
+use crate::{activity::{Activity, Controls}, db::{Db, FileStamp, PathSnapshot}, fsops, scan};
 
 pub type Feedback = Rc<dyn Fn(&str)>;
 pub type ShowToast = Rc<dyn Fn(adw::Toast)>;
@@ -46,6 +46,7 @@ pub fn show_menu(
     path_changed: PathChanged,
     toasts: ShowToast,
     state: &ItemMenu,
+    activity: &Rc<Activity>,
 ) -> Option<gtk::Popover> {
     state.close();
     if state.is_busy(&path) {
@@ -64,6 +65,11 @@ pub fn show_menu(
     });
 
     let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let controls = Controls::new(activity, false);
+    controls.bind(Some(path.clone()));
+    content.append(&controls.widget);
+    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    popover.connect_closed(move |_| controls.bind(None));
     let menu = Menu {
         path,
         refresh,
@@ -238,7 +244,7 @@ impl Menu {
             .unwrap_or(self.path.as_os_str())
             .to_string_lossy();
         let body = format!(
-            "“{filename}” will be moved to Trash. Its album and tag links will be removed."
+            "“{filename}” will be moved to Trash. Its library metadata and playback history will be removed."
         );
         let dialog = adw::AlertDialog::new(Some("Move to Trash?"), Some(&body));
         dialog.add_response("cancel", "Cancel");
@@ -264,8 +270,10 @@ impl Menu {
                 // GIO handles the freedesktop Trash spec, for which std has no API.
                 gio::File::for_path(&old).trash(gio::Cancellable::NONE)?;
                 let snapshot = Db::connect_default().and_then(|db| {
-                    let snapshot = db.snapshot_path(&old)?;
-                    Ok((snapshot, db.forget_path(&old)))
+                    match db.forget_path(&old) {
+                        Ok(snapshot) => Ok((snapshot, Ok(()))),
+                        Err(error) => Ok((db.snapshot_path(&old)?, Err(error))),
+                    }
                 });
                 let entry = existing.and_then(|existing| find_new_trash_entry(&old, &existing));
                 Ok::<_, glib::Error>((stamp, entry, snapshot))

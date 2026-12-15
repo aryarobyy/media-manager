@@ -27,8 +27,7 @@ pub struct Grid {
 struct Previews {
     active: RefCell<Option<Preview>>,
     durations: RefCell<HashMap<String, i64>>,
-    metas: RefCell<HashMap<String, thumb::VideoMeta>>,
-    meta_epoch: Cell<u64>,
+    thumbnail_work: Rc<thumb::WorkQueue>,
 }
 
 struct Preview {
@@ -333,50 +332,39 @@ impl Tile {
         self.badge.set_visible(is_video);
         self.set_resolution(None);
 
+        let is_current: Rc<dyn Fn() -> bool> = {
+            let tile = Rc::downgrade(self);
+            let path = path_str.clone();
+            Rc::new(move || tile.upgrade().is_some_and(|tile| tile.matches(&path, generation)))
+        };
         if is_video {
-            let cached_meta = previews.metas.borrow().get(&path_str).cloned();
             let hover_duration = previews.durations.borrow().get(&path_str).copied();
-            if let Some(meta) = cached_meta {
-                self.apply_meta(&name, &meta, hover_duration);
-            } else {
-                self.set_duration(hover_duration);
-                let weak = Rc::downgrade(self);
-                let weak_previews = Rc::downgrade(previews);
-                let expected_path = path_str.clone();
-                let meta_name = name;
-                let epoch = previews.meta_epoch.get();
-                thumb::request_meta(path.clone(), move |meta| {
-                    let (Some(tile), Some(meta)) = (weak.upgrade(), meta) else {
-                        return;
-                    };
-                    let mut hover_duration = None;
-                    if let Some(previews) = weak_previews.upgrade() {
-                        if previews.meta_epoch.get() == epoch {
-                            previews.metas.borrow_mut().insert(expected_path.clone(), meta.clone());
-                            hover_duration = previews.durations.borrow().get(&expected_path).copied();
-                        }
-                    }
-                    if tile.matches(&expected_path, generation) {
-                        tile.apply_meta(&meta_name, &meta, hover_duration);
-                    }
-                });
-            }
+            self.set_duration(hover_duration);
+            let weak = Rc::downgrade(self);
+            let weak_previews = Rc::downgrade(previews);
+            let expected_path = path_str.clone();
+            previews.thumbnail_work.request_meta(path.clone(), is_current.clone(), move |meta| {
+                let (Some(tile), Some(meta)) = (weak.upgrade(), meta) else { return };
+                if tile.matches(&expected_path, generation) {
+                    let hover_duration = weak_previews.upgrade()
+                        .and_then(|previews| previews.durations.borrow().get(&expected_path).copied());
+                    tile.apply_meta(&name, &meta, hover_duration);
+                }
+            });
         } else {
             self.set_duration(None);
         }
 
         if let Some(kind) = kind {
             let weak = Rc::downgrade(self);
-            thumb::request(path, kind, move |thumbnail| {
-                let (Some(tile), Some(path)) = (weak.upgrade(), thumbnail) else {
+            previews.thumbnail_work.request(path, kind, is_current, move |thumbnail| {
+                let (Some(tile), Some(texture)) = (weak.upgrade(), thumbnail) else {
                     return;
                 };
                 if tile.matches(&path_str, generation) {
-                    if let Ok(texture) = gdk::Texture::from_filename(path) {
-                        tile.thumbnail.set_paintable(Some(&texture));
-                        tile.thumbnail.set_visible(true);
-                        tile.placeholder.set_visible(false);
-                    }
+                    tile.thumbnail.set_paintable(Some(&texture));
+                    tile.thumbnail.set_visible(true);
+                    tile.placeholder.set_visible(false);
                 }
             });
         }
@@ -400,6 +388,7 @@ impl Tile {
     fn unbind(self: &Rc<Self>, item: &gtk::ListItem, previews: &Previews) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.path.replace(None);
+        previews.thumbnail_work.discard_stale();
         self.recent.set(None);
         self.progress.set_visible(false);
         self.set_hovered(false);
@@ -720,11 +709,6 @@ pub fn build(
                 return false;
             }
             let focus = gtk::prelude::GtkWindowExt::focus(&window);
-            if focus.as_ref().is_some_and(|focus| {
-                focus.is::<gtk::Editable>() || focus.ancestor(gtk::Popover::static_type()).is_some()
-            }) {
-                return false;
-            }
             let tile = {
                 let tiles = tiles.borrow();
                 tiles.values().find(|tile| tile.hovered.get() && tile.container.is_mapped()
@@ -801,9 +785,8 @@ pub fn build(
         selection,
         recent,
         clear_durations: Rc::new(move || {
-            previews.durations.borrow_mut().clear();
-            previews.metas.borrow_mut().clear();
-            previews.meta_epoch.set(previews.meta_epoch.get().wrapping_add(1));
+            previews.thumbnail_work.clear_pending();
+            drop(previews.durations.take());
         }),
         cancel_hover,
     }

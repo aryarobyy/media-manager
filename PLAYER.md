@@ -66,7 +66,7 @@ cargo test
 
 1. **Tahap 1 · playback lokal.** Mulai dari build bersih sesudah memasang paket, sambungkan GLArea sampai satu video MP4 dapat diputar, lalu pasang kontrol, integrasi grid dan resume. Uji klik ganda/Enter pada MP4 dan MKV, klik tunggal hanya memilih, gambar masih membuka lewat GIO, serta aksi eksternal video. Uji Space/←/→/↑/↓/F/M, seek klik/drag, mute/volume, resize, fullscreen keluar via Escape, video dengan rasio tak biasa dan orientasi yang dapat dicek, dan video rusak. Uji pemutaran ulang setelah tutup, pindah video saat loading, near-EOF dan EOF, resume setelah restart, rename/move/trash, serta DB lama dengan album dan tag. Smoke test pada 1× dan 2× bila tersedia dan cek audio saat hover/pemutar berganti.
 2. **Tahap 2 · kontrol lanjutan dan antrean lokal.** Tambahkan metadata, chapter dan marker, track, subtitle/audio, speed/loop, screenshot, OSD dan input mouse lanjutan. Buat antrean dari snapshot video pada folder/album/tag yang sedang aktif, lalu tambah navigasi, pencarian, pengurutan dasar dan recent. Uji campuran video dengan/tanpa chapter, track internal/eksternal, berkas berbeda panjang, serta pergantian item ketika scrub atau popover aktif.
-3. **Tahap 3 · fitur yang memerlukan integrasi atau preferensi lebih luas.** Tambahkan thumbnail timeline terpisah, playlist bertab/persisten, URL/yt-dlp, hardware decoding, MPRIS, integrasi desktop, editor shortcut/mouse dan perintah mpv kustom. Thumbnail timeline memakai worker FFmpeg terpisah dari playback, bucket waktu, cache terbatas, dan pembatalan hasil lama. URL hanya melalui aksi Buka URL eksplisit; gunakan argv tanpa shell dan laporkan helper yang hilang. Aktifkan decoding hardware setelah uji software baseline, mulai dari mode copy, lalu evaluasi native display handle untuk zero-copy pada Wayland/X11 dengan fallback software otomatis. [mpv 0.37 manual](https://github.com/mpv-player/mpv/blob/v0.37.0/DOCS/man/options.rst) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [yt-dlp EJS](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
+3. **Tahap 3 · fitur yang memerlukan integrasi atau preferensi lebih luas.** Cakupannya meliputi thumbnail timeline, streaming URL dan integrasi `yt-dlp`, playlist bertab, hardware decoding, MPRIS, integrasi desktop, editor shortcut dan mouse, serta perintah mpv kustom. Thumbnail timeline memakai FFmpeg terpisah dari pemutaran, cache per interval waktu, dan pembatalan hasil lama. Untuk decoding hardware, ukur mode copy terlebih dahulu, lalu evaluasi zero-copy pada Wayland dan X11 dengan fallback software otomatis. [mpv 0.37 manual](https://github.com/mpv-player/mpv/blob/v0.37.0/DOCS/man/options.rst) · [yt-dlp](https://github.com/yt-dlp/yt-dlp) · [yt-dlp EJS](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
 
 ## Checklist kesetaraan fitur
 
@@ -122,7 +122,7 @@ Tahap menunjukkan rilis pertama yang menargetkan fitur. Detail Haruna diacu dari
 | Impor/ekspor playlist | M3U dan judul/durasi Extended M3U, serta pembukaan playlist | Baca/tulis M3U/M3U8, path relatif dan URL; verifikasi round-trip judul/durasi | 3 |
 | Recent dan file terakhir | Daftar file/URL terakhir, aksi buka terakhir, batas jumlah dan hapus riwayat | Simpan riwayat file terbatas, buka terakhir; URL dan batas yang dapat diatur pada Tahap 3 | 2 |
 | Cache metadata dan pengelolaan data | Cache metadata SQLite, segarkan dari menu playlist dan opsi bersihkan tabel | Cache terbatas dengan refresh dan penghapusan data khusus playback/recent | 3 |
-| URL langsung dan yt-dlp | Streaming URL dan playlist YouTube melalui helper serta pilihan format streaming | Dialog URL, `ytdl=yes`, `ytdl-format`, error helper dan impor playlist URL | 3 |
+| URL langsung dan yt-dlp | Streaming URL dan playlist YouTube melalui helper serta pilihan format streaming | Dialog URL untuk HTTP dan HTTPS langsung. Integrasi helper dan playlist URL menjadi pekerjaan lanjutan | 3 |
 | Metadata URL dan buffering | Batch judul/durasi dan penanda bagian seek yang tersedia untuk YouTube | Antrean ekstraksi terbatas dan indikator cache/seekable range dari mpv | 3 |
 | Hardware decoding | Pilihan mode decoding dengan default auto pada konfigurasi Haruna | Mode software Tahap 1, pilihan auto/copy dengan fallback dan indikator decoder pada Tahap 3 | 3 |
 | Perintah mpv kustom | Perintah startup dan pintasan untuk properti, konfigurasi, skrip pengguna dan pesan skrip | Editor perintah eksplisit dengan parameter yang diteruskan ke mpv dan umpan balik error | 3 |
@@ -136,7 +136,16 @@ Tahap menunjukkan rilis pertama yang menargetkan fitur. Detail Haruna diacu dari
 
 Cakupan mengacu pada Haruna 1.9.1. Halaman fitur lama masih mencantumkan playlist compact, tetapi mode itu dihapus pada 1.9.0. Saat GitLab mengembalikan HTTP 403, sumber aksi diperiksa melalui mirror KDE. [Situs fitur](https://haruna.kde.org/) · [Halaman aplikasi dan changelog KDE](https://apps.kde.org/haruna/) · [Rilis 1.9/1.9.1](https://haruna.kde.org/blog/haruna-1.9/) · [Panduan perintah kustom](https://haruna.kde.org/blog/2024-05-21-interacting-with-mpv/) · [Aksi 1.9.1](https://github.com/KDE/haruna/blob/v1.9.1/src/models/actionsmodel.cpp) · [Pengaturan Haruna](https://github.com/KDE/haruna/tree/master/src/settings) · [Menu subtitle](https://raw.githubusercontent.com/KDE/haruna/master/src/qml/Menus/SubtitlesMenu.qml) · [Playlist](https://github.com/KDE/haruna/blob/master/src/playlist/Playlist.qml) · [Integrasi MediaInfo](https://bugs.kde.org/show_bug.cgi?id=518165)
 
+## Streaming dan batas penggunaan memori
+
+- **Buka URL Video** (`Ctrl+Shift+O`) membuka tautan HTTP atau HTTPS langsung, termasuk MP4 dan HLS. Seek mengikuti kemampuan stream. Posisi tersimpan, riwayat pemutaran, dan cache preview timeline berlaku untuk file lokal. Evaluasi `yt-dlp` terpisah untuk tautan ke halaman video.
+- **Buffer pemutaran.** libmpv memakai batas 48 MiB untuk paket ke depan dan 12 MiB untuk paket ke belakang, dengan target cache jaringan 12 detik. Batas ini berlaku untuk paket demuxer. Decoder dan renderer memiliki alokasi sendiri. [Dokumentasi opsi mpv](https://github.com/mpv-player/mpv/blob/v0.37.0/DOCS/man/options.rst)
+- **Preview timeline.** Cache RAM menyimpan maksimal 12 cuplikan berukuran hingga 160 × 90 piksel. Pembersihan di latar belakang menyisakan hingga 1.024 JPEG terbaru setiap putaran. Pemutar membatasi thread decoder dan filter FFmpeg untuk cuplikan awal maupun pembaruan cuplikan.
+- **Galeri.** Thumbnail dan metadata berbagi dua slot kerja. Pekerjaan yang masih menunggu dibuang saat tile berganti. Cache memakai path, ukuran, dan waktu modifikasi file dalam nanodetik. Thumbnail baru berukuran maksimal 256 × 256 piksel dengan rasio aspek sumber.
+
 ## Lampiran pintasan default Haruna 1.9.1
+
+Untuk pintasan yang aktif di Media Manager, lihat [panduan player](PANDUAN.md#player-video).
 
 | Kelompok | Tombol default Haruna |
 | --- | --- |

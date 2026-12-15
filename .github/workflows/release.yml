@@ -1,5 +1,5 @@
-# Push a tag like v0.3.0 -> build the .deb on Ubuntu 24.04 and attach it to a GitHub Release.
-# The tag must match `version` in Cargo.toml (v0.3.0 <-> 0.3.0).
+# A version tag builds the .deb on Ubuntu 24.04 and attaches it to a GitHub Release.
+# The tag must match `version` in Cargo.toml (v0.3.1 <-> 0.3.1).
 name: Release
 
 on:

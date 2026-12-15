@@ -1,8 +1,8 @@
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -129,9 +129,20 @@ fn require_vacant(path: &Path) -> io::Result<()> {
 }
 
 fn rename_to_vacant(src: &Path, destination: &Path) -> io::Result<()> {
-    // std has no atomic no-replace rename, so another process can create the destination between these calls.
-    require_vacant(destination)?;
-    fs::rename(src, destination)
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // Both paths stay valid for the syscall. The kernel rejects an occupied destination.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {

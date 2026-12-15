@@ -267,11 +267,18 @@ pub fn connect_shortcuts(window: &impl IsA<gtk::Window>, edit: impl Fn(Edit) -> 
     let held = Rc::new(RefCell::new(HashSet::new()));
     keys.connect_key_pressed({
         let held = held.clone();
+        let window = window.upcast_ref::<gtk::Window>().downgrade();
         move |_, key, code, modifiers| {
             use gdk::{Key, ModifierType as Mods};
             if modifiers.intersects(Mods::CONTROL_MASK | Mods::ALT_MASK | Mods::SUPER_MASK
                 | Mods::META_MASK | Mods::HYPER_MASK)
             {
+                return glib::Propagation::Proceed;
+            }
+            let focus = window.upgrade().and_then(|window| gtk::prelude::GtkWindowExt::focus(&window));
+            if focus.is_some_and(|widget| {
+                widget.is::<gtk::Editable>() || widget.ancestor(gtk::Popover::static_type()).is_some()
+            }) {
                 return glib::Propagation::Proceed;
             }
             let action = match key {

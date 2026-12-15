@@ -1,18 +1,19 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::hash_map::DefaultHasher,
-    ffi::{CStr, CString},
+    cmp::Reverse,
+    collections::{hash_map::DefaultHasher, BinaryHeap, VecDeque},
+    ffi::{CStr, CString, OsStr},
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     rc::{Rc, Weak},
-    sync::Mutex,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use adw::prelude::*;
-use gtk::{gdk, gio, glib};
+use glib::{Uri, UriFlags};
+use gtk::{gdk, gio};
 
 use crate::{
     activity::{self, Activity, Controls},
@@ -25,8 +26,136 @@ use crate::{
 const RESUME_TIMEOUT: Duration = Duration::from_secs(3);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(2);
-const PREVIEW_DELAY: Duration = Duration::from_millis(120);
+const SPEED_STEP: f64 = 0.25;
+const MAX_SPEED: f64 = 3.0;
+const PREVIEW_REFINE_DELAY: Duration = Duration::from_millis(180);
 const PREVIEW_BUCKET_SECONDS: u64 = 2;
+const PREVIEW_DECODE_TIMEOUT: Duration = Duration::from_secs(5);
+const PREVIEW_CACHE_FRAMES: usize = 12;
+const PREVIEW_WIDTH: i32 = 160;
+const PREVIEW_HEIGHT: i32 = 90;
+const PREVIEW_JPEG_BYTES: u64 = 64 * 1024;
+const PREVIEW_DISK_FRAMES: usize = 1024;
+
+const PLAYBACK_ACTIONS: &[(&str, &[&CStr])] = &[
+    ("pause", &[cstr!("set"), cstr!("pause"), cstr!("yes")]),
+    ("frame-backward", &[cstr!("frame-back-step")]),
+    ("frame-forward", &[cstr!("frame-step")]),
+    ("chapter-previous", &[cstr!("add"), cstr!("chapter"), cstr!("-1")]),
+    ("chapter-next", &[cstr!("add"), cstr!("chapter"), cstr!("1")]),
+    ("audio-previous", &[cstr!("cycle"), cstr!("aid"), cstr!("down")]),
+    ("audio-next", &[cstr!("cycle"), cstr!("aid"), cstr!("up")]),
+    ("subtitle-toggle", &[cstr!("cycle"), cstr!("sub-visibility")]),
+    ("subtitle-previous", &[cstr!("cycle"), cstr!("sid"), cstr!("down")]),
+    ("subtitle-next", &[cstr!("cycle"), cstr!("sid"), cstr!("up")]),
+    ("subtitle-seek-backward", &[cstr!("sub-seek"), cstr!("-1")]),
+    ("subtitle-seek-forward", &[cstr!("sub-seek"), cstr!("1")]),
+    ("subtitle-earlier", &[cstr!("add"), cstr!("sub-delay"), cstr!("-0.1")]),
+    ("subtitle-later", &[cstr!("add"), cstr!("sub-delay"), cstr!("0.1")]),
+    ("subtitle-up", &[cstr!("add"), cstr!("sub-pos"), cstr!("-1")]),
+    ("subtitle-down", &[cstr!("add"), cstr!("sub-pos"), cstr!("1")]),
+    ("subtitle-larger", &[cstr!("add"), cstr!("sub-scale"), cstr!("0.1")]),
+    ("subtitle-smaller", &[cstr!("add"), cstr!("sub-scale"), cstr!("-0.1")]),
+    ("ab-loop", &[cstr!("ab-loop")]),
+    ("deinterlace", &[cstr!("cycle"), cstr!("deinterlace")]),
+    ("pan-left", &[cstr!("add"), cstr!("video-pan-x"), cstr!("-0.05")]),
+    ("pan-right", &[cstr!("add"), cstr!("video-pan-x"), cstr!("0.05")]),
+    ("pan-up", &[cstr!("add"), cstr!("video-pan-y"), cstr!("-0.05")]),
+    ("pan-down", &[cstr!("add"), cstr!("video-pan-y"), cstr!("0.05")]),
+    ("rotate-clockwise", &[
+        cstr!("cycle-values"), cstr!("video-rotate"),
+        cstr!("0"), cstr!("90"), cstr!("180"), cstr!("270"),
+    ]),
+    ("rotate-counterclockwise", &[
+        cstr!("cycle-values"), cstr!("!reverse"), cstr!("video-rotate"),
+        cstr!("0"), cstr!("90"), cstr!("180"), cstr!("270"),
+    ]),
+    ("zoom-in", &[cstr!("add"), cstr!("video-zoom"), cstr!("0.1")]),
+    ("zoom-out", &[cstr!("add"), cstr!("video-zoom"), cstr!("-0.1")]),
+    ("zoom-reset", &[cstr!("set"), cstr!("video-zoom"), cstr!("0")]),
+];
+
+#[derive(Clone, PartialEq, Eq)]
+struct StreamUrl {
+    address: String,
+    host: String,
+}
+
+impl StreamUrl {
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if text.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\') {
+            return None;
+        }
+        let (_, location) = text.split_once("://")?;
+        let uri = Uri::parse(text, UriFlags::ENCODED).ok()?;
+        let scheme = uri.scheme();
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return None;
+        }
+        let host = uri.host().filter(|host| !host.is_empty())?.to_string();
+        // Retain the exact path and query for signed URLs.
+        Some(Self { address: format!("{scheme}://{location}"), host })
+    }
+}
+
+fn prompt_stream_url(parent: &impl IsA<gtk::Widget>, open: impl Fn(StreamUrl) + 'static) {
+    let dialog = adw::AlertDialog::new(
+        Some("Buka URL Video"),
+        Some("Masukkan tautan langsung HTTP atau HTTPS ke video atau stream HLS."),
+    );
+    let entry = gtk::Entry::builder()
+        .placeholder_text("https://…")
+        .input_purpose(gtk::InputPurpose::Url)
+        .activates_default(true)
+        .build();
+    entry.update_property(&[gtk::accessible::Property::Label("URL Video")]);
+    dialog.set_extra_child(Some(&entry));
+    dialog.add_response("cancel", "Batal");
+    dialog.add_response("open", "Buka");
+    dialog.set_response_appearance("open", adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled("open", false);
+    dialog.set_default_response(Some("open"));
+    dialog.set_close_response("cancel");
+    let weak_dialog = dialog.downgrade();
+    entry.connect_changed(move |entry| {
+        if let Some(dialog) = weak_dialog.upgrade() {
+            dialog.set_response_enabled("open", StreamUrl::parse(&entry.text()).is_some());
+        }
+    });
+    dialog.connect_response(Some("open"), move |_, _| {
+        if let Some(url) = StreamUrl::parse(&entry.text()) {
+            open(url);
+        }
+    });
+    dialog.present(Some(parent));
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum MediaSource {
+    File(PathBuf),
+    Stream(StreamUrl),
+}
+
+impl MediaSource {
+    fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::File(path) => Some(path),
+            Self::Stream(_) => None,
+        }
+    }
+
+    fn is_stream(&self) -> bool {
+        matches!(self, Self::Stream(_))
+    }
+
+    fn title(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::File(path) => video_name(path),
+            Self::Stream(url) => (&url.host[..]).into(),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct LibraryPlayer {
@@ -45,9 +174,46 @@ impl LibraryPlayer {
         path: PathBuf,
         recent: bool,
     ) {
+        self.show(parent, grid, db, feedback, activity, |player| {
+            player.open_from_grid(grid, path, recent);
+        });
+    }
+
+    pub fn open_url_prompt(
+        self: &Rc<Self>,
+        parent: &adw::ApplicationWindow,
+        grid: &gtk::GridView,
+        db: Rc<Db>,
+        feedback: Feedback,
+        activity: &Rc<Activity>,
+    ) {
+        let playback = Rc::downgrade(self);
+        let weak_parent = parent.downgrade();
+        let weak_grid = grid.downgrade();
+        let activity = activity.clone();
+        prompt_stream_url(parent, move |url| {
+            if let (Some(playback), Some(parent), Some(grid)) =
+                (playback.upgrade(), weak_parent.upgrade(), weak_grid.upgrade())
+            {
+                playback.show(&parent, &grid, db.clone(), feedback.clone(), &activity, |player| {
+                    player.open_stream(url);
+                });
+            }
+        });
+    }
+
+    fn show(
+        &self,
+        parent: &adw::ApplicationWindow,
+        grid: &gtk::GridView,
+        db: Rc<Db>,
+        feedback: Feedback,
+        activity: &Rc<Activity>,
+        open: impl FnOnce(&Player),
+    ) {
         let current = self.player.borrow().upgrade().filter(|player| !player.closed.get());
         if let (Some(window), Some(player)) = (self.window.upgrade(), current) {
-            player.open_from_grid(grid, path, recent);
+            open(&player);
             window.present();
             return;
         }
@@ -79,7 +245,7 @@ impl LibraryPlayer {
         });
         self.window.set(Some(&window));
         self.player.replace(Rc::downgrade(&player));
-        player.open_from_grid(grid, path, recent);
+        open(&player);
         window.present();
         player.area.grab_focus();
     }
@@ -99,8 +265,8 @@ impl LibraryPlayer {
     ) {
         let Some(player) = self.player.borrow().upgrade() else { return };
         let mut state = player.state.borrow_mut();
-        if state.next.as_deref() == Some(old) {
-            state.next = destination.map(Path::to_path_buf);
+        if state.next.as_ref().and_then(MediaSource::local_path) == Some(old) {
+            state.next = destination.map(|path| MediaSource::File(path.to_path_buf()));
         }
         let playlist_index = state.playlist.iter().position(|path| path.as_path() == old);
         if let Some(index) = playlist_index {
@@ -108,6 +274,13 @@ impl LibraryPlayer {
                 state.playlist[index] = path.to_path_buf();
             } else {
                 state.playlist.remove(index);
+                if state.current == Some(index) {
+                    state.removed_current = Some(index);
+                } else if let Some(gap) = state.removed_current.as_mut() {
+                    if index < *gap {
+                        *gap -= 1;
+                    }
+                }
                 state.current = state.current.and_then(|current| match current.cmp(&index) {
                     std::cmp::Ordering::Less => Some(current),
                     std::cmp::Ordering::Equal => None,
@@ -116,14 +289,14 @@ impl LibraryPlayer {
             }
         }
         let mut media_changed = false;
-        if let Some(media) = state.media.as_mut().filter(|media| media.path.as_path() == old) {
+        if let Some(media) = state.media.as_mut().filter(|media| media.source.local_path() == Some(old)) {
             media_changed = true;
             if let Some(path) = destination {
-                media.path = path.to_path_buf();
+                media.source = MediaSource::File(path.to_path_buf());
                 media.stamp = stamps.filter(|(before, _)| Some(*before) == media.stamp)
                     .map(|(_, after)| after);
                 media.recent_saved = None;
-                player.set_title(path);
+                player.set_title(&video_name(path));
             } else {
                 media.trashed = true;
                 media.stamp = None;
@@ -134,14 +307,14 @@ impl LibraryPlayer {
             player.refresh_playlist();
         }
         if media_changed {
-            player.preview.dismiss();
+            player.preview.reset();
             player.item_controls.bind(destination.map(Path::to_path_buf));
         }
     }
 }
 
 struct Media {
-    path: PathBuf,
+    source: MediaSource,
     stamp: Option<FileStamp>,
     load_id: u64,
     entry: Option<i64>,
@@ -150,17 +323,25 @@ struct Media {
     ready: bool,
     ended: bool,
     trashed: bool,
+    stop_pending: bool,
     resume: Option<f64>,
     resume_from_recent: bool,
     time: Option<f64>,
     duration: Option<f64>,
     seekable: Option<bool>,
+    buffering: bool,
     seek: Option<Seek>,
     last_saved: Option<i64>,
     last_checkpoint: Instant,
     last_observed_time: Option<f64>,
     last_observed_duration: Option<f64>,
     recent_saved: Option<(i64, i64)>,
+}
+
+impl Media {
+    fn can_reopen(&self) -> bool {
+        self.ended && !self.trashed && (self.ready || self.source.is_stream())
+    }
 }
 
 struct Seek {
@@ -177,20 +358,27 @@ struct Seek {
 struct State {
     playlist: Vec<PathBuf>,
     current: Option<usize>,
-    next: Option<PathBuf>,
+    removed_current: Option<usize>,
+    next: Option<MediaSource>,
     media: Option<Media>,
     paused: bool,
     volume: f64,
     muted: bool,
+    speed: f64,
+    pending_speed: Option<(u64, f64)>,
 }
 
 impl State {
+    fn requested_speed(&self) -> f64 {
+        self.pending_speed.map_or(self.speed, |(_, speed)| speed)
+    }
+
     fn neighbor(&self, forward: bool) -> Option<&PathBuf> {
         let index = match (self.current, forward) {
             (Some(index), true) => index + 1,
             (Some(index), false) => index.checked_sub(1)?,
-            (None, true) => 0,
-            (None, false) => return None,
+            (None, true) => self.removed_current.unwrap_or(0),
+            (None, false) => self.removed_current?.checked_sub(1)?,
         };
         self.playlist.get(index)
     }
@@ -230,6 +418,7 @@ struct Player {
     playlist_names: gtk::StringList,
     mute: gtk::Button,
     volume: gtk::Scale,
+    speed: gtk::MenuButton,
     fullscreen: gtk::Button,
     item_controls: Rc<Controls>,
 }
@@ -274,18 +463,25 @@ impl Player {
         time.add_css_class("numeric");
         let play = gtk::Button::new();
         let previous = gtk::Button::new();
-        button_label(&previous, "media-skip-backward-symbolic", "Previous video (P / Page Up)");
+        button_label(&previous, "media-skip-backward-symbolic", "Previous video (Shift+,)");
         let next = gtk::Button::new();
-        button_label(&next, "media-skip-forward-symbolic", "Next video (N / Page Down)");
+        button_label(&next, "media-skip-forward-symbolic", "Next video (Shift+. or N)");
         let playlist_toggle = gtk::ToggleButton::builder()
             .icon_name("view-list-symbolic")
-            .tooltip_text("Playlist (L)")
+            .tooltip_text("Playlist (P)")
             .build();
-        playlist_toggle.update_property(&[gtk::accessible::Property::Label("Playlist (L)")]);
+        playlist_toggle.update_property(&[gtk::accessible::Property::Label("Playlist (P)")]);
         let mute = gtk::Button::new();
         let volume = scale(100.0, "Volume");
         volume.set_size_request(80, -1);
         volume.set_value(100.0);
+        let speed = gtk::MenuButton::new();
+        speed.set_tooltip_text(Some("Playback speed ([ / ] / Backspace)"));
+        let speed_menu = gio::Menu::new();
+        speed_menu.append(Some("Slower ([)"), Some("player.speed-down"));
+        speed_menu.append(Some("Normal speed (Backspace)"), Some("player.speed-reset"));
+        speed_menu.append(Some("Faster (])"), Some("player.speed-up"));
+        speed.set_menu_model(Some(&speed_menu));
         let fullscreen = gtk::Button::new();
         button_label(&fullscreen, "view-fullscreen-symbolic", "Fullscreen (F)");
 
@@ -299,6 +495,7 @@ impl Player {
         row.append(&spacer);
         row.append(&mute);
         row.append(&volume);
+        row.append(&speed);
         row.append(&playlist_toggle);
         row.append(&fullscreen);
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -373,8 +570,8 @@ impl Player {
             recent_playlist: Cell::new(false),
             engine: RefCell::new(None),
             state: RefCell::new(State {
-                playlist: Vec::new(), current: None, next: None, media: None,
-                paused: true, volume: 100.0, muted: false,
+                playlist: Vec::new(), current: None, removed_current: None, next: None, media: None,
+                paused: true, volume: 100.0, muted: false, speed: 1.0, pending_speed: None,
             }),
             id: Cell::new(0),
             closed: Cell::new(false),
@@ -387,7 +584,7 @@ impl Player {
             last_interaction: Cell::new(Instant::now()),
             area, header, status, revealer, panel, seek, time, play, previous, next,
             playlist_toggle, playlist_panel, playlist_view: playlist_view.clone(),
-            playlist_selection, playlist_names, mute, volume, fullscreen, item_controls,
+            playlist_selection, playlist_names, mute, volume, speed, fullscreen, item_controls,
         });
         let weak = Rc::downgrade(&player);
         playlist_view.connect_activate(move |_, index| {
@@ -436,13 +633,23 @@ impl Player {
         self.add_action(&actions, "play-pause", |p| p.play_pause());
         self.add_action(&actions, "seek-backward", |p| p.seek_relative(-5.0));
         self.add_action(&actions, "seek-forward", |p| p.seek_relative(5.0));
+        self.add_action(&actions, "seek-backward-medium", |p| p.seek_relative(-15.0));
+        self.add_action(&actions, "seek-forward-medium", |p| p.seek_relative(15.0));
+        self.add_action(&actions, "restart", |p| p.restart());
+        self.add_action(&actions, "stop", |p| p.stop());
+        self.add_action(&actions, "resume-position", |p| p.seek_to_resume());
+        self.add_action(&actions, "speed-down", |p| p.step_speed(-SPEED_STEP));
+        self.add_action(&actions, "speed-reset", |p| p.set_speed(1.0));
+        self.add_action(&actions, "speed-up", |p| p.step_speed(SPEED_STEP));
         self.add_action(&actions, "volume-up", |p| p.change_volume(p.volume.value() + 5.0));
         self.add_action(&actions, "volume-down", |p| p.change_volume(p.volume.value() - 5.0));
         self.add_action(&actions, "mute", |p| p.command(&[cstr!("cycle"), cstr!("mute")]));
         self.add_action(&actions, "previous", |p| p.navigate(false));
         self.add_action(&actions, "next", |p| p.navigate(true));
         self.add_action(&actions, "playlist", |p| {
-            p.playlist_toggle.set_active(!p.playlist_toggle.is_active());
+            if p.playlist_toggle.is_sensitive() {
+                p.playlist_toggle.set_active(!p.playlist_toggle.is_active());
+            }
         });
         self.add_action(&actions, "fullscreen", |p| p.toggle_fullscreen());
         self.add_action(&actions, "exit-fullscreen", |p| {
@@ -450,6 +657,9 @@ impl Player {
                 window.unfullscreen();
             }
         });
+        for &(name, command) in PLAYBACK_ACTIONS {
+            self.add_action(&actions, name, move |p| p.media_command(command));
+        }
         self.play.set_action_name(Some("player.play-pause"));
         self.previous.set_action_name(Some("player.previous"));
         self.next.set_action_name(Some("player.next"));
@@ -483,22 +693,44 @@ impl Player {
         });
         surface.add_controller(motion);
 
-        let focus_video = gtk::GestureClick::new();
-        let area = self.area.downgrade();
-        focus_video.connect_pressed(move |_, _, _, _| {
-            if let Some(area) = area.upgrade() {
-                area.grab_focus();
+        let video_click = gtk::GestureClick::new();
+        video_click.set_button(0);
+        let weak = Rc::downgrade(self);
+        video_click.connect_pressed(move |gesture, _, _, _| {
+            if let Some(player) = weak.upgrade() {
+                player.area.grab_focus();
+                match gesture.current_button() {
+                    gdk::BUTTON_PRIMARY => player.step_speed(-SPEED_STEP),
+                    gdk::BUTTON_SECONDARY => player.step_speed(SPEED_STEP),
+                    gdk::BUTTON_MIDDLE => player.play_pause(),
+                    _ => {}
+                }
             }
         });
-        self.area.add_controller(focus_video);
+        self.area.add_controller(video_click);
+
+        let scroll = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+        );
+        let weak = Rc::downgrade(self);
+        scroll.connect_scroll(move |_, _, y| {
+            let Some(player) = weak.upgrade() else { return glib::Propagation::Proceed };
+            if y != 0.0 && player.volume.is_sensitive() {
+                player.change_volume(player.volume.value() - 5.0 * y.signum());
+            }
+            glib::Propagation::Stop
+        });
+        self.area.add_controller(scroll);
 
         let tab = gtk::EventControllerKey::new();
         tab.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         tab.connect_key_pressed(move |_, key, _, modifiers| {
             let Some(player) = weak.upgrade() else { return glib::Propagation::Proceed };
-            // Scales and the playlist also bind Page Up/Down. Navigation wins in the player.
+            // Scales also bind Page Up/Down. Keep chapter navigation available from controls.
             if matches!(key, gdk::Key::Page_Up | gdk::Key::Page_Down)
+                || (matches!(key, gdk::Key::Left | gdk::Key::Right)
+                    && modifiers.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::CONTROL_MASK))
                 || (key == gdk::Key::Escape && player.preview.is_visible())
             {
                 return player.key(key, modifiers);
@@ -579,7 +811,7 @@ impl Player {
         self.volume.add_controller(drag);
     }
 
-    fn add_action(self: &Rc<Self>, group: &gio::SimpleActionGroup, name: &str, run: fn(&Self)) {
+    fn add_action(self: &Rc<Self>, group: &gio::SimpleActionGroup, name: &str, run: impl Fn(&Self) + 'static) {
         let action = gio::SimpleAction::new(name, None);
         let weak = Rc::downgrade(self);
         action.connect_activate(move |_, _| {
@@ -703,7 +935,9 @@ impl Player {
 
     fn show_preview(self: &Rc<Self>, position: f64, x: f64) {
         let target = self.state.borrow().media.as_ref().and_then(|media| {
-            if !media.ready || media.ended || media.trashed || media.seekable != Some(true) {
+            if !media.ready || media.ended || media.trashed || media.source.is_stream()
+                || media.seekable != Some(true)
+            {
                 return None;
             }
             // The final bucket must start before EOF, including exact multiples of two seconds.
@@ -723,73 +957,147 @@ impl Player {
         if self.preview.request.replace(Some(target)) == Some(target) {
             return;
         }
-        self.preview.clear_image();
         self.preview.cancel_timer();
-        let weak = Rc::downgrade(self);
-        self.preview.timer.replace(Some(glib::timeout_add_local_once(PREVIEW_DELAY, move || {
-            if let Some(player) = weak.upgrade() {
-                let _ = player.preview.timer.take();
-                player.fetch_preview();
-            }
-        })));
+        if let Some(job) = self.preview.job.borrow().as_ref().filter(|job| job.refine) {
+            job.cancel();
+        }
+        if self.preview.shown.get().is_some_and(|shown| {
+            shown.session != target.session || shown.bucket.abs_diff(target.bucket) > 1
+        }) {
+            self.preview.clear_image();
+        }
+        self.fetch_preview(false);
     }
 
-    fn fetch_preview(self: &Rc<Self>) {
-        if self.preview.busy.get() || self.preview.timer.borrow().is_some() || self.closed.get() {
+    fn fetch_preview(self: &Rc<Self>, refine: bool) {
+        if self.closed.get() {
             return;
         }
         let Some(target) = self.preview.request.get() else { return };
+        if self.preview.show_cached(target) || self.preview.job.borrow().is_some() {
+            return;
+        }
         let source = self.state.borrow().media.as_ref().and_then(|media| {
+            let path = media.source.local_path()?;
             (media.load_id == target.session && !media.ended && !media.trashed)
-                .then(|| (media.path.clone(), media.stamp))
+                .then(|| (path.to_path_buf(), media.stamp))
         });
-        let Some((path, stamp)) = source else { return };
-        self.preview.busy.set(true);
+        let Some((path, Some(stamp))) = source else { return };
+        let job = Rc::new(PreviewJob::new(refine));
+        self.preview.job.replace(Some(job.clone()));
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let frame = gio::spawn_blocking(move || seek_frame(&path, stamp, target.bucket))
-                .await
-                .ok()
-                .flatten();
+            let exact = refine || target.bucket == 0;
+            let frame = seek_frame(path, stamp, target.bucket, exact, &job).await;
             let Some(player) = weak.upgrade() else { return };
-            player.preview.busy.set(false);
-            if player.preview.request.get() == Some(target) {
-                player.preview.cancel_timer();
-                player.preview.picture.set_paintable(frame.as_ref());
-            } else {
-                player.fetch_preview();
+            player.preview.job.take();
+            if job.cancelled.get() || player.preview.request.get() != Some(target) {
+                player.fetch_preview(false);
+                return;
+            }
+            let mut exact = exact;
+            if let Some((texture, accurate)) = frame {
+                player.preview.show_frame(target, &texture);
+                if accurate {
+                    player.preview.remember_frame(target, texture);
+                    exact = true;
+                }
+            }
+            if !exact {
+                let weak = Rc::downgrade(&player);
+                player.preview.timer.replace(Some(glib::timeout_add_local_once(PREVIEW_REFINE_DELAY, move || {
+                    if let Some(player) = weak.upgrade() {
+                        let _ = player.preview.timer.take();
+                        player.fetch_preview(true);
+                    }
+                })));
             }
         });
     }
 
-    fn key(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
-        if modifiers.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK
-            | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK | gdk::ModifierType::HYPER_MASK)
-        {
+    fn key(self: &Rc<Self>, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
+        use gdk::{Key, ModifierType as Mods};
+
+        if modifiers.intersects(Mods::SUPER_MASK | Mods::META_MASK | Mods::HYPER_MASK) {
             return glib::Propagation::Proceed;
         }
         let Some(window) = self.window.upgrade() else { return glib::Propagation::Proceed };
         let focus = gtk::prelude::GtkWindowExt::focus(&window);
-        if focus.as_ref().is_some_and(|widget| widget.is::<gtk::Entry>()) {
+        if focus.as_ref().is_some_and(|widget| {
+            widget.is::<gtk::Editable>() || widget.ancestor(gtk::Popover::static_type()).is_some()
+        }) {
             return glib::Propagation::Proceed;
         }
-        let action = match key {
-            gdk::Key::space if !focus.as_ref().is_some_and(|widget| widget.is::<gtk::Button>()) => "play-pause",
-            gdk::Key::f | gdk::Key::F => "fullscreen",
-            gdk::Key::m | gdk::Key::M => "mute",
-            gdk::Key::l | gdk::Key::L => "playlist",
-            gdk::Key::n | gdk::Key::N | gdk::Key::Page_Down => "next",
-            gdk::Key::p | gdk::Key::P | gdk::Key::Page_Up => "previous",
-            gdk::Key::Escape if self.preview.is_visible() => {
+        let shift = modifiers.contains(Mods::SHIFT_MASK);
+        let control = modifiers.contains(Mods::CONTROL_MASK);
+        let alt = modifiers.contains(Mods::ALT_MASK);
+        let action = match (control, alt, shift, key) {
+            (true, false, true, Key::o | Key::O) => {
+                let weak = Rc::downgrade(self);
+                prompt_stream_url(&window, move |url| {
+                    if let Some(player) = weak.upgrade().filter(|player| !player.closed.get()) {
+                        player.open_stream(url);
+                    }
+                });
+                return glib::Propagation::Stop;
+            }
+            (true, true, false, Key::Left) => "pan-left",
+            (true, true, false, Key::Right) => "pan-right",
+            (true, true, false, Key::Up) => "pan-up",
+            (true, true, false, Key::Down) => "pan-down",
+            (true, false, true, Key::p | Key::P) => "resume-position",
+            (true, false, _, Key::plus | Key::KP_Add) => "zoom-in",
+            (true, false, false, Key::minus | Key::KP_Subtract) => "zoom-out",
+            (true, false, false, Key::_0 | Key::KP_0) => "zoom-reset",
+            (true, false, false, Key::Left) => "subtitle-seek-backward",
+            (true, false, false, Key::Right) => "subtitle-seek-forward",
+            (true, false, false, Key::s | Key::S) => "subtitle-toggle",
+            (true, false, false, Key::z | Key::Z) => "subtitle-larger",
+            (true, false, false, Key::x | Key::X) => "subtitle-smaller",
+            (true, false, false, Key::r | Key::R) => "rotate-clockwise",
+            (true, false, false, Key::e | Key::E) => "rotate-counterclockwise",
+            (false, false, true, Key::Left) => "seek-backward-medium",
+            (false, false, true, Key::Right) => "seek-forward-medium",
+            (false, false, true, Key::comma | Key::less) => "previous",
+            (false, false, true, Key::period | Key::greater) => "next",
+            (false, false, true, Key::_2 | Key::at) => "audio-previous",
+            (false, false, true, Key::_3 | Key::numbersign) => "audio-next",
+            (false, false, true, Key::j | Key::J) => "subtitle-previous",
+            (false, false, true, Key::z | Key::Z) => "subtitle-later",
+            (false, false, true, Key::r | Key::R) => "subtitle-down",
+            (false, false, false, Key::space)
+                if !focus.as_ref().is_some_and(|widget| widget.is::<gtk::Button>()) => "play-pause",
+            (false, false, false, Key::AudioPlay) => "play-pause",
+            (false, false, false, Key::AudioPause) => "pause",
+            (false, false, false, Key::AudioStop | Key::Stop) => "stop",
+            (false, false, false, Key::AudioPrev) => "previous",
+            (false, false, false, Key::AudioNext | Key::n | Key::N) => "next",
+            (false, false, false, Key::F5) => "restart",
+            (false, false, false, Key::comma) => "frame-backward",
+            (false, false, false, Key::period) => "frame-forward",
+            (false, false, false, Key::Page_Down) => "chapter-previous",
+            (false, false, false, Key::Page_Up) => "chapter-next",
+            (false, false, false, Key::bracketleft) => "speed-down",
+            (false, false, false, Key::bracketright) => "speed-up",
+            (false, false, false, Key::BackSpace) => "speed-reset",
+            (false, false, false, Key::f | Key::F) => "fullscreen",
+            (false, false, false, Key::m | Key::M) => "mute",
+            (false, false, false, Key::p | Key::P) => "playlist",
+            (false, false, false, Key::l | Key::L) => "ab-loop",
+            (false, false, false, Key::d | Key::D) => "deinterlace",
+            (false, false, false, Key::j | Key::J) => "subtitle-next",
+            (false, false, false, Key::z | Key::Z) => "subtitle-earlier",
+            (false, false, false, Key::r | Key::R) => "subtitle-up",
+            (false, false, false, Key::Escape) if self.preview.is_visible() => {
                 self.preview.dismiss();
                 return glib::Propagation::Stop;
             }
-            gdk::Key::Escape if window.is_fullscreen() => "exit-fullscreen",
-            gdk::Key::Left | gdk::Key::Right | gdk::Key::Up | gdk::Key::Down
+            (false, false, false, Key::Escape) if window.is_fullscreen() => "exit-fullscreen",
+            (false, false, false, Key::Left | Key::Right | Key::Up | Key::Down)
                 if !focus.as_ref().is_some_and(|widget| widget.is::<gtk::Scale>()) => match key {
-                    gdk::Key::Left => "seek-backward",
-                    gdk::Key::Right => "seek-forward",
-                    gdk::Key::Up => "volume-up",
+                    Key::Left => "seek-backward",
+                    Key::Right => "seek-forward",
+                    Key::Up => "volume-up",
                     _ => "volume-down",
                 },
             _ => return glib::Propagation::Proceed,
@@ -818,7 +1126,7 @@ impl Player {
                 }
             });
             let mpv = Mpv::new(context, target)?;
-            for property in [Property::Pause, Property::Volume, Property::Mute] {
+            for property in [Property::Pause, Property::Volume, Property::Mute, Property::Speed] {
                 mpv.observe(0, property)?;
             }
             Ok(mpv)
@@ -844,7 +1152,7 @@ impl Player {
     }
 
     fn release(&self) {
-        self.preview.dismiss();
+        self.preview.reset();
         self.seek_pointer_x.set(None);
         if let Some(timer) = self.timer.borrow_mut().take() {
             timer.remove();
@@ -854,11 +1162,12 @@ impl Player {
         if let Some(mut media) = state.media.take() {
             self.checkpoint(&mut media, true);
             if !self.closed.get() && !media.trashed && !media.ended && state.next.is_none() {
-                state.next = Some(media.path);
+                state.next = Some(media.source);
             }
         }
         self.scrub.set(None);
         self.volume_drag.set(false);
+        state.pending_speed = None;
         self.item_controls.bind(None);
         // Renderer::drop makes its own GL context current before freeing it.
         drop(self.engine.borrow_mut().take());
@@ -880,9 +1189,19 @@ impl Player {
             let mut state = self.state.borrow_mut();
             state.playlist = paths;
             state.current = state.playlist.iter().position(|item| item == &path);
+            state.removed_current = None;
         }
         self.refresh_playlist();
         self.request(path);
+    }
+
+    fn open_stream(&self, url: StreamUrl) {
+        self.recent_playlist.set(false);
+        self.state.borrow_mut().playlist.clear();
+        self.playlist_toggle.set_active(false);
+        self.request_source(MediaSource::Stream(url));
+        self.refresh_playlist();
+        self.area.grab_focus();
     }
 
     fn refresh_playlist(&self) {
@@ -896,9 +1215,10 @@ impl Player {
     }
 
     fn sync_playlist(&self) {
-        let (current, has_previous, has_next) = {
+        let (current, has_previous, has_next, has_playlist) = {
             let state = self.state.borrow();
-            (state.current, state.neighbor(false).is_some(), state.neighbor(true).is_some())
+            (state.current, state.neighbor(false).is_some(), state.neighbor(true).is_some(),
+                !state.playlist.is_empty())
         };
         let selected = current.map_or(gtk::INVALID_LIST_POSITION, |index| index as u32);
         if self.playlist_selection.selected() != selected {
@@ -909,6 +1229,7 @@ impl Player {
         }
         self.previous.set_sensitive(has_previous);
         self.next.set_sensitive(has_next);
+        self.playlist_toggle.set_sensitive(has_playlist);
     }
 
     fn navigate(&self, forward: bool) {
@@ -919,23 +1240,42 @@ impl Player {
     }
 
     fn request(&self, path: PathBuf) {
+        self.request_source(MediaSource::File(path));
+    }
+
+    fn request_source(&self, source: MediaSource) {
         self.read_events();
         let mut state = self.state.borrow_mut();
         let already_open = state.media.as_ref().is_some_and(|media| {
-            media.path == path && !media.ended && !media.trashed
+            media.source == source && !media.ended && !media.trashed && !media.stop_pending
         });
-        state.current = state.playlist.iter().position(|item| item == &path);
-        state.next = (!already_open).then_some(path);
+        state.current = source.local_path().and_then(|path| {
+            state.playlist.iter().position(|item| item.as_path() == path)
+        });
+        state.removed_current = None;
+        state.next = (!already_open).then_some(source);
+        if state.next.is_some() {
+            if let Some(media) = state.media.as_mut().filter(|media| {
+                media.source.is_stream() && !media.ready && !media.ended && !media.stop_pending
+            }) {
+                self.stop_opening_stream(media);
+            }
+        }
         drop(state);
         self.sync_playlist();
         self.start_next();
     }
 
     fn start_next(&self) {
+        self.load_next(true);
+    }
+
+    fn load_next(&self, resume_playback: bool) {
         let engine = self.engine.borrow();
         let Some(engine) = engine.as_ref() else {
             if !self.area.is_realized() {
-                self.set_status("Loading video…");
+                let stream = self.state.borrow().next.as_ref().is_some_and(MediaSource::is_stream);
+                self.set_status(if stream { "Opening stream…" } else { "Loading video…" });
             }
             return;
         };
@@ -943,23 +1283,26 @@ impl Player {
         if state.media.as_ref().is_some_and(|media| !media.ready && !media.ended) {
             return;
         }
-        let Some(path) = state.next.take() else { return };
-        state.current = state.playlist.iter().position(|item| item == &path);
-        self.set_title(&path);
-        self.set_status("Loading video…");
+        let Some(source) = state.next.take() else { return };
+        let path = source.local_path();
+        let stream = source.is_stream();
+        state.current = path.and_then(|path| state.playlist.iter().position(|item| item.as_path() == path));
+        state.removed_current = None;
+        self.set_title(&source.title());
+        self.set_status(if stream { "Opening stream…" } else { "Loading video…" });
         // The scrub thumb is uncommitted. Checkpoint the last observed playback position.
         self.scrub.set(None);
         if let Some(mut old) = state.media.take() {
             self.checkpoint(&mut old, true);
             engine.unobserve(old.load_id);
         }
-        let stamp = FileStamp::read(&path);
-        let saved_resume = stamp.and_then(|stamp| {
-            self.db_result(self.db.resume_position(&path, stamp)).flatten()
+        let stamp = path.and_then(FileStamp::read);
+        let saved_resume = path.zip(stamp).and_then(|(path, stamp)| {
+            self.db_result(self.db.resume_position(path, stamp)).flatten()
         });
-        let recent = stamp.filter(|_| self.recent_playlist.get()).and_then(|stamp| {
-            self.activity.pending_play(&path, stamp)
-                .or_else(|| self.db.recent_play_of(&path).map_err(|error| {
+        let recent = path.zip(stamp).filter(|_| self.recent_playlist.get()).and_then(|(path, stamp)| {
+            self.activity.pending_play(path, stamp)
+                .or_else(|| self.db.recent_play_of(path).map_err(|error| {
                     eprintln!("Could not read recent playback for {}: {error}", path.display());
                 }).ok().flatten())
                 .filter(|play| play.stamp == stamp)
@@ -968,30 +1311,38 @@ impl Player {
             (!play.finished && play.position_ms >= 5000)
                 .then_some(play.position_ms)
         });
-        let resume = resume_ms.map(|ms| ms as f64 / 1000.0);
+        let resume = resume_ms.filter(|_| resume_playback).map(|ms| ms as f64 / 1000.0);
         let load_id = self.next_id();
         state.paused = true;
-        let controls_path = path.clone();
-        match engine.load(load_id, &path) {
+        let controls_path = path.map(Path::to_path_buf);
+        let load = match &source {
+            MediaSource::File(path) => engine.load(load_id, path),
+            MediaSource::Stream(url) => engine.load_stream(load_id, &url.address),
+        };
+        match load {
             Ok(()) => {
                 state.media = Some(Media {
-                    path, stamp, load_id, resume,
+                    source, stamp, load_id, resume,
                     resume_from_recent: recent.is_some(),
                     entry: None, loaded: None, started: false, ready: false, ended: false,
-                    trashed: false, time: None, duration: None, seekable: None, seek: None,
+                    trashed: false, stop_pending: false, time: None, duration: None, seekable: None,
+                    buffering: false,
+                    seek: None,
                     last_saved: saved_resume, last_checkpoint: Instant::now(),
                     last_observed_time: None, last_observed_duration: None, recent_saved: None,
                 });
             }
             Err(error) => {
                 let _ = engine.command(0, &[cstr!("stop")]);
-                self.set_status(&format!("Could not open video: {error}"));
+                let what = if stream { "stream" } else { "video" };
+                self.set_status(&format!("Could not open {what}: {error}"));
             }
         }
-        let controls_path = state.media.as_ref().map(|_| controls_path);
+        let controls_path = state.media.as_ref().and(controls_path);
         drop(state);
+        self.item_controls.widget.set_visible(!stream);
         self.item_controls.bind(controls_path);
-        self.preview.dismiss();
+        self.preview.reset();
         self.reveal();
         self.sync_playlist();
         self.sync_controls();
@@ -1039,6 +1390,20 @@ impl Player {
                 state.muted = value != 0.0;
                 return;
             }
+            Event::Property(0, Property::Speed, Some(value)) if value.is_finite() => {
+                state.speed = value;
+                return;
+            }
+            Event::Command(id, error) if state.pending_speed.is_some_and(|(pending, _)| id == pending) => {
+                if let Some((_, speed)) = state.pending_speed.take() {
+                    if error < 0 {
+                        eprintln!("Could not set playback speed: {}", mpv::error_string(error));
+                    } else {
+                        state.speed = speed;
+                    }
+                }
+                return;
+            }
             Event::Command(0, error) if error < 0 => {
                 eprintln!("Player command failed: {}", mpv::error_string(error));
                 return;
@@ -1047,13 +1412,23 @@ impl Player {
         }
         let Some(media) = state.media.as_mut().filter(|media| !media.ended) else { return };
         match event {
-            Event::Start(entry) if media.entry.is_none() => media.entry = Some(entry),
+            Event::Start(entry) if media.entry.is_none() => {
+                media.entry = Some(entry);
+                if media.stop_pending {
+                    self.stop_opening_stream(media);
+                }
+            }
             Event::Loaded if media.entry.is_some() && media.loaded.is_none() => {
                 media.loaded = Some(Instant::now());
                 if let Some(engine) = self.engine.borrow().as_ref() {
                     for property in [Property::Time, Property::Duration, Property::Seekable] {
                         if let Err(error) = engine.observe(media.load_id, property) {
                             eprintln!("Could not observe playback property: {error}");
+                        }
+                    }
+                    if media.source.is_stream() {
+                        if let Err(error) = engine.observe(media.load_id, Property::CachePaused) {
+                            eprintln!("Could not observe stream buffering: {error}");
                         }
                     }
                 }
@@ -1078,6 +1453,12 @@ impl Player {
                         }
                     }
                     Property::Seekable => media.seekable = value.map(|value| value != 0.0),
+                    Property::CachePaused if media.source.is_stream() => {
+                        media.buffering = value.is_some_and(|value| value != 0.0);
+                        if media.ready {
+                            self.set_status(if media.buffering { "Buffering stream…" } else { "" });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1096,7 +1477,8 @@ impl Player {
             Event::Command(id, error) if id == media.load_id && error < 0 => {
                 media.ended = true;
                 let _ = self.send(0, &[cstr!("stop")]);
-                self.set_status(&format!("Could not open video: {}", mpv::error_string(error)));
+                let what = if media.source.is_stream() { "stream" } else { "video" };
+                self.set_status(&format!("Could not open {what}: {}", mpv::error_string(error)));
             }
             Event::Command(id, error) if media.seek.as_ref().is_some_and(|seek| seek.id == id) => {
                 if error < 0 {
@@ -1109,26 +1491,29 @@ impl Player {
                 }
             }
             Event::End(entry, reason) if media.entry == Some(entry) => {
+                let stream = media.source.is_stream();
                 let eof = matches!(reason, EndReason::Eof);
                 let position = media.seek.as_ref().map(|seek| seek.target).or(media.time);
                 let finished = eof && media.ready && position.zip(media.duration)
                     .map_or(true, |(position, duration)| duration - position <= 5.0);
                 self.checkpoint_recent(media, true, finished);
                 match reason {
+                    EndReason::Eof if stream => self.set_status("Stream ended"),
                     EndReason::Eof if finished => {
                         self.clear_resume(media);
                         self.set_status("End of video");
                     }
                     EndReason::Eof => self.set_status("Video ended before the expected duration"),
                     EndReason::Error(error) => {
-                        self.set_status(&format!("Could not play video: {}", mpv::error_string(error)));
+                        let what = if stream { "stream" } else { "video" };
+                        self.set_status(&format!("Could not play {what}: {}", mpv::error_string(error)));
                     }
                     EndReason::Other => self.set_status("Playback stopped"),
                 }
                 media.ended = true;
                 self.scrub.set(None);
-                if eof && !self.closed.get() && state.next.is_none() {
-                    state.next = state.neighbor(true).cloned();
+                if eof && !stream && !self.closed.get() && state.next.is_none() {
+                    state.next = state.neighbor(true).cloned().map(MediaSource::File);
                 }
             }
             Event::Shutdown | Event::Overflow => {
@@ -1146,6 +1531,9 @@ impl Player {
         let replacing = state.next.is_some();
         let Some(media) = state.media.as_mut().filter(|media| !media.ended) else { return };
         let Some(loaded) = media.loaded else { return };
+        if media.stop_pending && !replacing {
+            return;
+        }
         if replacing && !media.ready {
             // The load is identified now. Leave it paused when a newer request is waiting.
             media.ended = true;
@@ -1197,7 +1585,7 @@ impl Player {
         if let Err(error) = self.send(0, &[cstr!("set"), cstr!("pause"), cstr!("no")]) {
             self.set_status(&format!("Could not start playback: {error}"));
         } else {
-            self.set_status("");
+            self.set_status(if media.buffering { "Buffering stream…" } else { "" });
             self.checkpoint_recent(media, false, false);
         }
     }
@@ -1207,7 +1595,7 @@ impl Player {
         self.start_next();
         {
             let mut state = self.state.borrow_mut();
-            if let Some(media) = state.media.as_mut() {
+            if let Some(media) = state.media.as_mut().filter(|media| !media.source.is_stream()) {
                 if media.last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                     media.last_checkpoint = Instant::now();
                     self.checkpoint(media, false);
@@ -1221,6 +1609,7 @@ impl Player {
         let playing = !state.paused && state.media.as_ref().is_some_and(|m| m.ready && !m.ended);
         self.revealer.set_reveal_child(!window.is_fullscreen() || !playing || controls_focused
             || self.scrub.get().is_some() || self.volume_drag.get() || self.preview.is_visible()
+            || self.speed.popover().is_some_and(|popover| popover.is_visible())
             || self.last_interaction.get().elapsed() < OVERLAY_TIMEOUT);
         drop(state);
         self.sync_controls();
@@ -1228,6 +1617,7 @@ impl Player {
 
     fn checkpoint(&self, media: &mut Media, leaving: bool) {
         self.checkpoint_recent(media, leaving, false);
+        let Some(path) = media.source.local_path() else { return };
         if !media.ready || media.ended || media.seek.is_some() || self.scrub.get() == Some(media.load_id) {
             return;
         }
@@ -1239,11 +1629,13 @@ impl Player {
         if position < 5000 || duration - position <= 5000 {
             if leaving && self.clear_resume(media) {
                 media.last_saved = None;
+                media.resume = None;
             }
-        } else if media.last_saved != Some(position) && FileStamp::read(&media.path) == Some(stamp)
-            && self.db_result(self.db.save_resume(&media.path, stamp, position, duration)).is_some()
+        } else if media.last_saved != Some(position) && FileStamp::read(path) == Some(stamp)
+            && self.db_result(self.db.save_resume(path, stamp, position, duration)).is_some()
         {
             media.last_saved = Some(position);
+            media.resume = Some(position as f64 / 1000.0);
             media.last_checkpoint = Instant::now();
         }
     }
@@ -1254,7 +1646,7 @@ impl Player {
         {
             return;
         }
-        let Some(stamp) = media.stamp else { return };
+        let Some((path, stamp)) = media.source.local_path().zip(media.stamp) else { return };
         let duration_ms = media.last_observed_duration.map_or(0, milliseconds);
         let mut position_ms = media.last_observed_time.map_or(0, milliseconds);
         if duration_ms > 0 {
@@ -1265,15 +1657,15 @@ impl Player {
         }
         let last_played_ms = SystemTime::now().duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64);
-        self.activity.record(media.path.clone(), RecentPlay {
+        self.activity.record(path.to_path_buf(), RecentPlay {
             stamp, last_played_ms, position_ms, duration_ms, finished,
         });
         media.recent_saved = Some((position_ms, duration_ms));
     }
 
     fn clear_resume(&self, media: &Media) -> bool {
-        media.stamp.is_some_and(|stamp| {
-            self.db_result(self.db.clear_resume(&media.path, stamp)).is_some()
+        media.source.local_path().zip(media.stamp).is_some_and(|(path, stamp)| {
+            self.db_result(self.db.clear_resume(path, stamp)).is_some()
         })
     }
 
@@ -1289,9 +1681,14 @@ impl Player {
         let state = self.state.borrow();
         let media = state.media.as_ref().filter(|media| media.ready && !media.ended);
         let duration = media.and_then(|media| media.duration).unwrap_or(0.0);
+        let stream = state.media.as_ref().is_some_and(|media| media.source.is_stream());
         let can_seek = duration > 0.0 && media.is_some_and(|media| media.seekable == Some(true));
         self.seek.set_sensitive(can_seek);
-        self.play.set_sensitive(media.is_some());
+        self.play.set_sensitive(state.media.as_ref().is_some_and(|media| {
+            (media.ready && !media.ended) || media.can_reopen()
+        }));
+        self.speed.set_sensitive(media.is_some());
+        self.sync_speed_label(state.requested_speed());
         let has_engine = self.engine.borrow().is_some();
         self.volume.set_sensitive(has_engine);
         self.mute.set_sensitive(has_engine);
@@ -1301,12 +1698,12 @@ impl Player {
             }).unwrap_or(0.0);
             self.seek.set_range(0.0, if can_seek { duration } else { 1.0 });
             self.seek.set_value(time);
-            self.set_time_label(time, duration);
+            self.set_time_label(time, (!stream || duration > 0.0).then_some(duration));
         }
         if !self.volume_drag.get() {
             self.volume.set_value(state.volume);
         }
-        if state.paused {
+        if state.paused || media.is_none() {
             button_label(&self.play, "media-playback-start-symbolic", "Play (Space)");
         } else {
             button_label(&self.play, "media-playback-pause-symbolic", "Pause (Space)");
@@ -1324,12 +1721,14 @@ impl Player {
     }
 
     fn show_time(&self, position: f64) {
-        let duration = self.state.borrow().media.as_ref().and_then(|media| media.duration).unwrap_or(0.0);
+        let duration = self.state.borrow().media.as_ref().and_then(|media| media.duration);
         self.set_time_label(position, duration);
     }
 
-    fn set_time_label(&self, position: f64, duration: f64) {
-        self.time.set_label(&format!("{} / {}", crate::format_time(position as u64), crate::format_time(duration as u64)));
+    fn set_time_label(&self, position: f64, duration: Option<f64>) {
+        let position = crate::format_time(position as u64);
+        let duration = duration.map_or_else(|| "—".to_owned(), |duration| crate::format_time(duration as u64));
+        self.time.set_label(&format!("{position} / {duration}"));
     }
 
     fn next_id(&self) -> u64 {
@@ -1378,9 +1777,110 @@ impl Player {
         }
     }
 
+    fn seek_to_resume(&self) {
+        let position = self.state.borrow().media.as_ref().and_then(|media| {
+            media.resume.or_else(|| media.last_saved.map(|position| position as f64 / 1000.0))
+        });
+        if let Some(position) = position {
+            self.seek_to(position);
+        }
+    }
+
     fn play_pause(&self) {
+        self.reveal();
+        if let Some(source) = self.stopped_source() {
+            self.request_source(source);
+        } else {
+            self.media_command(&[cstr!("cycle"), cstr!("pause")]);
+        }
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.borrow_mut();
+        if let Some(media) = state.media.as_mut().filter(|media| {
+            !media.ended && (media.ready || media.source.is_stream())
+        }) {
+            if media.ready {
+                self.checkpoint(media, true);
+                self.command(&[cstr!("stop")]);
+            } else if !media.stop_pending {
+                self.stop_opening_stream(media);
+            }
+        }
+    }
+
+    fn stop_opening_stream(&self, media: &mut Media) {
+        // An entry removed before START_FILE has no END_FILE to release the load gate.
+        media.stop_pending = true;
+        if media.entry.is_some() {
+            if let Err(error) = self.send(0, &[cstr!("stop")]) {
+                media.stop_pending = false;
+                eprintln!("Could not interrupt stream opening: {error}");
+            }
+        }
+    }
+
+    fn restart(&self) {
+        let source = self.stopped_source().or_else(|| {
+            self.state.borrow().media.as_ref()
+                .filter(|media| {
+                    media.ready && !media.ended && media.source.is_stream()
+                        && (media.seekable != Some(true) || media.duration.is_none())
+                })
+                .map(|media| media.source.clone())
+        });
+        if let Some(source) = source {
+            self.state.borrow_mut().next = Some(source);
+            self.load_next(false);
+        } else {
+            self.seek_to(0.0);
+        }
+    }
+
+    fn stopped_source(&self) -> Option<MediaSource> {
+        self.state.borrow().media.as_ref()
+            .filter(|media| media.can_reopen())
+            .map(|media| media.source.clone())
+    }
+
+    fn media_command(&self, command: &[&CStr]) {
         if self.state.borrow().media.as_ref().is_some_and(|m| m.ready && !m.ended) {
-            self.command(&[cstr!("cycle"), cstr!("pause")]);
+            self.command(command);
+        }
+    }
+
+    fn step_speed(&self, delta: f64) {
+        let speed = self.state.borrow().requested_speed();
+        self.set_speed(speed + delta);
+    }
+
+    fn set_speed(&self, speed: f64) {
+        self.reveal();
+        let speed = speed.clamp(SPEED_STEP, MAX_SPEED);
+        let mut state = self.state.borrow_mut();
+        if !state.media.as_ref().is_some_and(|media| media.ready && !media.ended)
+            || speed == state.requested_speed()
+        {
+            return;
+        }
+        let id = self.next_id();
+        let value = CString::new(speed.to_string()).expect("number contains no NUL");
+        match self.send(id, &[cstr!("set"), cstr!("speed"), &value]) {
+            Ok(()) => {
+                state.pending_speed = Some((id, speed));
+                self.sync_speed_label(speed);
+            }
+            Err(error) => eprintln!("Could not set playback speed: {error}"),
+        }
+    }
+
+    fn sync_speed_label(&self, speed: f64) {
+        let label = format!("{speed}×");
+        if self.speed.label().as_deref() != Some(label.as_str()) {
+            self.speed.set_label(&label);
+            self.speed.update_property(&[gtk::accessible::Property::Label(
+                &format!("Playback speed {label}"),
+            )]);
         }
     }
 
@@ -1421,9 +1921,9 @@ impl Player {
         self.revealer.set_reveal_child(true);
     }
 
-    fn set_title(&self, path: &Path) {
+    fn set_title(&self, title: &str) {
         if let Some(window) = self.window.upgrade() {
-            window.set_title(Some(&video_name(path)));
+            window.set_title(Some(title));
         }
     }
 
@@ -1448,15 +1948,17 @@ struct SeekPreview {
     picture: gtk::Picture,
     time: gtk::Label,
     request: Cell<Option<PreviewKey>>,
+    shown: Cell<Option<PreviewKey>>,
     timer: RefCell<Option<glib::SourceId>>,
-    busy: Cell<bool>,
+    job: RefCell<Option<Rc<PreviewJob>>>,
+    frames: RefCell<VecDeque<(PreviewKey, gdk::Texture)>>,
 }
 
 impl SeekPreview {
     fn new(seek: &gtk::Scale) -> Self {
         let picture = gtk::Picture::builder()
-            .width_request(160)
-            .height_request(90)
+            .width_request(PREVIEW_WIDTH)
+            .height_request(PREVIEW_HEIGHT)
             .content_fit(gtk::ContentFit::Contain)
             .build();
         let time = gtk::Label::new(None);
@@ -1474,8 +1976,10 @@ impl SeekPreview {
         Self {
             popover, picture, time,
             request: Cell::new(None),
+            shown: Cell::new(None),
             timer: RefCell::new(None),
-            busy: Cell::new(false),
+            job: RefCell::new(None),
+            frames: RefCell::new(VecDeque::new()),
         }
     }
 
@@ -1490,7 +1994,32 @@ impl SeekPreview {
     }
 
     fn clear_image(&self) {
+        self.shown.set(None);
         self.picture.set_paintable(None::<&gdk::Texture>);
+    }
+
+    fn show_frame(&self, key: PreviewKey, frame: &gdk::Texture) {
+        self.shown.set(Some(key));
+        self.picture.set_paintable(Some(frame));
+    }
+
+    fn show_cached(&self, key: PreviewKey) -> bool {
+        let mut frames = self.frames.borrow_mut();
+        let Some(index) = frames.iter().position(|(cached, _)| *cached == key) else { return false };
+        let Some(item) = frames.remove(index) else { return false };
+        let frame = item.1.clone();
+        frames.push_back(item);
+        drop(frames);
+        self.show_frame(key, &frame);
+        true
+    }
+
+    fn remember_frame(&self, key: PreviewKey, frame: gdk::Texture) {
+        let mut frames = self.frames.borrow_mut();
+        if frames.len() == PREVIEW_CACHE_FRAMES {
+            frames.pop_front();
+        }
+        frames.push_back((key, frame));
     }
 
     fn dismiss(&self) {
@@ -1499,61 +2028,199 @@ impl SeekPreview {
         }
         self.request.set(None);
         self.cancel_timer();
+        if let Some(job) = self.job.borrow().as_ref() {
+            job.cancel();
+        }
         self.clear_image();
+    }
+
+    fn reset(&self) {
+        self.dismiss();
+        self.frames.borrow_mut().clear();
     }
 }
 
 impl Drop for SeekPreview {
     fn drop(&mut self) {
         self.cancel_timer();
+        if let Some(job) = self.job.get_mut().as_ref() {
+            job.cancel();
+        }
         if self.popover.parent().is_some() {
             self.popover.unparent();
         }
     }
 }
 
-fn seek_frame(path: &Path, stamp: Option<FileStamp>, bucket: u64) -> Option<gdk::Texture> {
-    // The player can close and reopen before a worker exits. Serialize FFmpeg across windows too.
-    static FFMPEG: Mutex<()> = Mutex::new(());
-    let metadata = fs::metadata(path).ok()?;
-    if stamp.is_none() || FileStamp::read(path) != stamp {
-        return None;
-    }
-    let mut hash = DefaultHasher::new();
-    path.hash(&mut hash);
-    metadata.len().hash(&mut hash);
-    metadata.modified().ok()?.hash(&mut hash);
-    let dir = glib::user_cache_dir().join("media-manager").join("seek")
-        .join(format!("{:016x}", hash.finish()));
-    let cached = dir.join(format!("{bucket}.jpg"));
-    if let Ok(texture) = gdk::Texture::from_filename(&cached) {
-        return Some(texture);
+struct PreviewJob {
+    refine: bool,
+    cancelled: Cell<bool>,
+    process: RefCell<Option<gio::Subprocess>>,
+}
+
+impl PreviewJob {
+    fn new(refine: bool) -> Self {
+        Self { refine, cancelled: Cell::new(false), process: RefCell::new(None) }
     }
 
-    let _ffmpeg = FFMPEG.lock().ok()?;
-    let start = (bucket * PREVIEW_BUCKET_SECONDS).to_string();
-    let output = Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-ss", &start, "-i"])
-        .arg(path)
-        .args([
-            "-map", "0:V:0", "-frames:v", "1", "-vf", "scale=160:-2",
-            "-c:v", "mjpeg", "-threads", "1", "-f", "image2pipe", "pipe:1",
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.is_empty() || FileStamp::read(path) != stamp {
-        return None;
-    }
-    let bytes = glib::Bytes::from_owned(output.stdout);
-    let texture = gdk::Texture::from_bytes(&bytes).ok()?;
-    if fs::create_dir_all(&dir).is_ok() {
-        let temporary = dir.join(format!(".{bucket}-{}.jpg", std::process::id()));
-        if fs::write(&temporary, bytes.as_ref()).and_then(|()| fs::rename(&temporary, &cached)).is_err() {
-            let _ = fs::remove_file(temporary);
+    fn cancel(&self) {
+        if !self.cancelled.replace(true) {
+            if let Some(process) = self.process.borrow().as_ref() {
+                process.force_exit();
+            }
         }
     }
-    Some(texture)
+
+    async fn decode(&self, path: &Path, bucket: u64, exact: bool) -> Option<glib::Bytes> {
+        if self.cancelled.get() {
+            return None;
+        }
+        let start = (bucket * PREVIEW_BUCKET_SECONDS).to_string();
+        let threads = if exact { "4" } else { "2" };
+        let mut args = vec![
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-filter_threads", "1",
+            "-ss", &start, "-threads:v", threads,
+        ];
+        if !exact {
+            // Offer a keyframe while an exact seek would still be decoding intervening frames.
+            args.extend(["-noaccurate_seek", "-skip_frame", "nokey"]);
+        }
+        args.push("-i");
+        let mut args: Vec<&OsStr> = args.into_iter().map(OsStr::new).collect();
+        args.push(path.as_os_str());
+        let scale = format!(
+            "scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+        );
+        args.extend([
+            "-map", "0:V:0", "-frames:v", "1", "-vf", &scale,
+            "-c:v", "mjpeg", "-threads", "1", "-f", "image2pipe", "pipe:1",
+        ].into_iter().map(OsStr::new));
+        let process = gio::Subprocess::newv(
+            &args,
+            gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+        ).ok()?;
+        self.process.replace(Some(process.clone()));
+        let output = crate::thumb::tool_output(&process, PREVIEW_DECODE_TIMEOUT).await;
+        self.process.take();
+        let bytes = output?;
+        (!bytes.is_empty() && bytes.len() as u64 <= PREVIEW_JPEG_BYTES
+            && !self.cancelled.get()).then_some(bytes)
+    }
+}
+
+async fn seek_frame(
+    path: PathBuf,
+    stamp: FileStamp,
+    bucket: u64,
+    exact: bool,
+    job: &PreviewJob,
+) -> Option<(gdk::Texture, bool)> {
+    let root = glib::user_cache_dir().join("media-manager").join("seek");
+    let cache_root = root.clone();
+    let cache_source = path.clone();
+    let (cached, texture) = gio::spawn_blocking(move || {
+        let metadata = fs::metadata(&cache_source).ok()?;
+        if FileStamp::from_metadata(&metadata) != Some(stamp) {
+            return None;
+        }
+        let mut hash = DefaultHasher::new();
+        cache_source.hash(&mut hash);
+        metadata.len().hash(&mut hash);
+        metadata.modified().ok()?.hash(&mut hash);
+        let cached = cache_root
+            .join(format!("{:016x}", hash.finish())).join(format!("{bucket}.jpg"));
+        let texture = fs::symlink_metadata(&cached).ok()
+            .filter(|meta| meta.is_file() && meta.len() <= PREVIEW_JPEG_BYTES)
+            .and_then(|_| gdk::Texture::from_filename(&cached).ok())
+            .filter(|frame| frame.width() <= PREVIEW_WIDTH && frame.height() <= PREVIEW_HEIGHT);
+        Some((cached, texture))
+    }).await.ok().flatten()?;
+    if let Some(texture) = texture {
+        return Some((texture, true));
+    }
+
+    let bytes = job.decode(&path, bucket, exact).await?;
+    let (texture, saved) = gio::spawn_blocking(move || {
+        if FileStamp::read(&path) != Some(stamp) {
+            return None;
+        }
+        let texture = gdk::Texture::from_bytes(&bytes).ok()?;
+        let saved = exact && save_preview(&cached, bucket, &bytes);
+        Some((texture, saved))
+    }).await.ok().flatten()?;
+    if saved {
+        schedule_preview_prune(root);
+    }
+    Some((texture, exact))
+}
+
+fn save_preview(cached: &Path, bucket: u64, bytes: &[u8]) -> bool {
+    let Some(dir) = cached.parent() else { return false };
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temporary = dir.join(format!(".{bucket}-{}-{id}.jpg", std::process::id()));
+    if fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, cached)).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(temporary);
+    false
+}
+
+fn schedule_preview_prune(root: PathBuf) {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    static PRUNING: AtomicBool = AtomicBool::new(false);
+    // Sweep on the first write and then periodically without delaying the frame display.
+    if WRITES.fetch_add(1, Ordering::Relaxed) % 32 != 0 || PRUNING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    glib::spawn_future_local(async move {
+        let _ = gio::spawn_blocking(move || prune_preview_cache(&root)).await;
+        PRUNING.store(false, Ordering::Relaxed);
+    });
+}
+
+fn prune_preview_cache(root: &Path) {
+    let Ok(sources) = fs::read_dir(root) else { return };
+    let mut newest = BinaryHeap::new();
+    for source in sources.flatten() {
+        let name = source.file_name();
+        if !source.file_type().is_ok_and(|kind| kind.is_dir())
+            || !name.to_str().is_some_and(|name| name.len() == 16 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            continue;
+        }
+        let Ok(frames) = fs::read_dir(source.path()) else { continue };
+        for frame in frames.flatten() {
+            let path = frame.path();
+            if path.extension() != Some(OsStr::new("jpg"))
+                || !path.file_stem().and_then(OsStr::to_str).is_some_and(|stem| stem.parse::<u64>().is_ok())
+            {
+                continue;
+            }
+            let Ok(meta) = frame.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let expired = if meta.len() > PREVIEW_JPEG_BYTES {
+                Some(path)
+            } else {
+                newest.push(Reverse((meta.modified().unwrap_or(UNIX_EPOCH), path)));
+                if newest.len() <= PREVIEW_DISK_FRAMES {
+                    continue;
+                }
+                newest.pop().map(|Reverse((_, path))| path)
+            };
+            let Some(expired) = expired else { continue };
+            if fs::remove_file(&expired).is_ok() {
+                if let Some(source_dir) = expired.parent() {
+                    let _ = fs::remove_dir(source_dir);
+                }
+            }
+        }
+    }
 }
 
 fn scale(max: f64, label: &str) -> gtk::Scale {

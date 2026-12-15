@@ -8,7 +8,7 @@ Pasang sekali, lalu buka dari menu aplikasi seperti app biasa. Tidak perlu `carg
 
 ## 1. Download
 
-Ambil file `media-manager_0.3.0_amd64.deb` dari halaman **Releases** repo ini, simpan di folder `Downloads`.
+Ambil paket terbaru dari halaman **Releases** repo ini, simpan di folder `Downloads`, lalu gunakan nama paket yang tertera saat memasang.
 
 ## 2. Install
 
@@ -18,10 +18,10 @@ Buka Terminal (`Ctrl+Alt+T`), lalu:
 
 ```bash
 cd ~/Downloads
-sudo apt install ./media-manager_0.3.0_amd64.deb
+sudo apt install ./media-manager_*.deb
 ```
 
-Masukkan password laptop kalau diminta. `apt` otomatis memasang semua yang dibutuhkan (GTK, libadwaita, libmpv, ffmpeg, GStreamer).
+Gunakan pola `*.deb` jika hanya ada satu paket Media Manager di folder tersebut. Masukkan password laptop kalau diminta. `apt` otomatis memasang dependensinya (GTK, libadwaita, libmpv, ffmpeg, GStreamer).
 
 > Tanda `./` di depan nama file wajib. Tanpa itu `apt` mencari paket di internet, bukan file di folder ini.
 > Jangan pakai `sudo dpkg -i`, karena `dpkg` tidak memasang dependency.
@@ -83,19 +83,48 @@ Sidebar **Timeline** mengelompokkan file per bulan. **Albums** dan **Tags** beri
 
 ### Player video
 
-| Tombol | Fungsi |
+Untuk streaming, pilih **Buka URL Video** dari menu **☰** atau tekan `Ctrl+Shift+O`. Tempel tautan langsung HTTP atau HTTPS, misalnya ke file MP4 atau playlist HLS `.m3u8`, lalu pilih **Buka**. Tombol seek tersedia jika stream mendukungnya. Riwayat dan posisi tersimpan berlaku untuk file lokal.
+
+| Tombol atau gestur | Fungsi |
 |---|---|
-| `Space` | Play / pause |
+| `Ctrl+Shift+O` | Buka tautan langsung video atau stream |
+| `Space` atau klik tengah pada video | Play / pause |
+| `[` / `]` atau klik kiri / kanan pada video | Perlambat / percepat 0,25× per klik atau tekan, dalam rentang 0,25×–3× |
+| `Backspace` | Kembali ke 1× |
 | `←` / `→` | Mundur / maju 5 detik |
-| `↑` / `↓` | Volume |
+| `Shift+←` / `Shift+→` | Mundur / maju 15 detik |
+| `↑` / `↓` atau roda mouse di atas video | Naikkan / turunkan volume |
 | `M` | Mute |
 | `F` | Fullscreen |
 | `Esc` | Keluar fullscreen |
-| `L` | Tampilkan / sembunyikan playlist |
-| `N` / `P` (atau `PageDown` / `PageUp`) | Video berikutnya / sebelumnya |
+| `P` | Tampilkan / sembunyikan playlist |
+| `Shift+.` atau `N` | Video berikutnya |
+| `Shift+,` | Video sebelumnya |
+| `Page Up` / `Page Down` | Chapter berikutnya / sebelumnya |
+| `.` / `,` | Maju / mundur satu frame |
+| `F5` | Kembali ke awal video |
+| Tombol media **Stop** | Hentikan playback. Tekan `Space` untuk melanjutkan pemutaran |
+| `Ctrl+Shift+P` | Lompat ke posisi yang tersimpan |
+| `L` | Tandai awal, tandai akhir, lalu hapus pengulangan A–B |
 | `H`, `1` – `5`, `0` | Favorit dan rating, sama seperti di library |
 
-Arahkan kursor ke seek bar untuk melihat cuplikan frame di waktu itu. Posisi terakhir setiap video disimpan otomatis, jadi video yang dibuka lagi akan lanjut dari situ.
+Angka kecepatan di bilah kontrol juga membuka menu untuk memperlambat, mempercepat, atau kembali ke 1×.
+
+| Tombol | Fungsi |
+|---|---|
+| `Shift+2` / `Shift+3` | Track audio sebelumnya / berikutnya |
+| `Ctrl+S` | Tampilkan / sembunyikan subtitle |
+| `Shift+J` / `J` | Track subtitle sebelumnya / berikutnya |
+| `Ctrl+←` / `Ctrl+→` | Cue subtitle sebelumnya / berikutnya |
+| `Z` / `Shift+Z` | Majukan / tunda waktu tampil subtitle |
+| `R` / `Shift+R` | Naikkan / turunkan posisi subtitle |
+| `Ctrl+Z` / `Ctrl+X` | Perbesar / perkecil subtitle |
+| `Ctrl+R` / `Ctrl+E` | Putar gambar searah / berlawanan arah jarum jam |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Perbesar / perkecil / reset zoom |
+| `Ctrl+Alt+panah` | Geser gambar |
+| `D` | Aktifkan / nonaktifkan deinterlace |
+
+Arahkan kursor ke timeline untuk melihat cuplikan. Saat kursor diam, pemutar memperbarui cuplikan ke posisi yang lebih dekat dengan kursor. Posisi terakhir setiap video disimpan otomatis, jadi video yang dibuka lagi akan lanjut dari situ.
 
 ## 6. Update ke versi baru
 

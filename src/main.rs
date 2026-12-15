@@ -310,6 +310,7 @@ fn build_ui(
     let open_video: grid::VideoFn = {
         let (window, db, feedback) = (window.downgrade(), db.clone(), feedback.clone());
         let (activity, state) = (activity.clone(), state_slot.clone());
+        let playback = playback.clone();
         Rc::new(move |grid, path| {
             if let Some(window) = window.upgrade() {
                 let recent = state.borrow().upgrade()
@@ -354,6 +355,7 @@ fn build_ui(
     search.add_css_class("library-search");
     header.pack_start(&search);
     let menu = gio::Menu::new();
+    menu.append(Some("Buka URL Video"), Some("win.open-video-url"));
     menu.append(Some("Pengaturan folder"), Some("win.folder-settings"));
     let header_menu = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
@@ -502,6 +504,21 @@ fn build_ui(
     });
     window.add_action(&focus_search);
     app.set_accels_for_action("win.focus-search", &["<Control>f"]);
+
+    let open_url = gio::SimpleAction::new("open-video-url", None);
+    {
+        let (window, grid_view) = (window.downgrade(), grid.view.downgrade());
+        let cancel_hover = grid.cancel_hover.clone();
+        let (db, activity, feedback) = (db.clone(), activity.clone(), state.feedback.clone());
+        open_url.connect_activate(move |_, _| {
+            if let (Some(window), Some(grid_view)) = (window.upgrade(), grid_view.upgrade()) {
+                cancel_hover();
+                playback.open_url_prompt(&window, &grid_view, db.clone(), feedback.clone(), &activity);
+            }
+        });
+    }
+    window.add_action(&open_url);
+    app.set_accels_for_action("win.open-video-url", &["<Control><Shift>o"]);
 
     let folder_settings = gio::SimpleAction::new("folder-settings", None);
     {

@@ -169,6 +169,8 @@ pub enum Property {
     Seekable,
     Volume,
     Mute,
+    Speed,
+    CachePaused,
 }
 
 impl Property {
@@ -180,11 +182,14 @@ impl Property {
             Self::Seekable => (cstr!("seekable"), MPV_FORMAT_FLAG),
             Self::Volume => (cstr!("volume"), MPV_FORMAT_DOUBLE),
             Self::Mute => (cstr!("mute"), MPV_FORMAT_FLAG),
+            Self::Speed => (cstr!("speed"), MPV_FORMAT_DOUBLE),
+            Self::CachePaused => (cstr!("paused-for-cache"), MPV_FORMAT_FLAG),
         }
     }
 
     fn from_name(name: &CStr) -> Option<Self> {
-        [Self::Pause, Self::Time, Self::Duration, Self::Seekable, Self::Volume, Self::Mute]
+        [Self::Pause, Self::Time, Self::Duration, Self::Seekable, Self::Volume, Self::Mute,
+            Self::Speed, Self::CachePaused]
             .into_iter()
             .find(|property| property.spec().0 == name)
     }
@@ -487,6 +492,10 @@ impl Mpv {
             (cstr!("ytdl"), cstr!("no")),
             (cstr!("idle"), cstr!("yes")),
             (cstr!("volume-max"), cstr!("100")),
+            // Keep the default distinction between a local file and a network stream.
+            (cstr!("demuxer-max-bytes"), cstr!("48MiB")),
+            (cstr!("demuxer-max-back-bytes"), cstr!("12MiB")),
+            (cstr!("cache-secs"), cstr!("12")),
         ] {
             set_option(name, value)?;
         }
@@ -528,7 +537,28 @@ impl Mpv {
 
     pub fn load(&self, id: u64, path: &Path) -> Result<(), String> {
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
-        self.command(id, &[cstr!("loadfile"), &path, cstr!("replace"), cstr!("pause=yes")])
+        self.load_media(id, &path, cstr!("pause=yes"))
+    }
+
+    pub fn load_stream(&self, id: u64, url: &str) -> Result<(), String> {
+        let url = CString::new(url).map_err(|_| "Invalid stream URL".to_owned())?;
+        // HLS needs nested HTTP connections and may open encrypted segments via crypto.
+        // Force libavformat for streams so the per-file allowlist covers nested reads.
+        let options = cstr!(
+            "pause=yes,demuxer=lavf,network-timeout=15,tls-verify=yes,autoload-files=no,\
+            stream-lavf-o=[protocol_whitelist=[http,https,tcp,tls,crypto,httpproxy]],\
+            demuxer-lavf-o=[protocol_whitelist=[http,https,tcp,tls,crypto,httpproxy]]"
+        );
+        self.load_media(id, &url, options)
+    }
+
+    fn load_media(&self, id: u64, source: &CStr, options: &CStr) -> Result<(), String> {
+        // mpv 0.38 added a playlist index before the per-file options argument.
+        if unsafe { mpv_client_api_version() } >= ((2 << 16) | 3) {
+            self.command(id, &[cstr!("loadfile"), source, cstr!("replace"), cstr!("-1"), options])
+        } else {
+            self.command(id, &[cstr!("loadfile"), source, cstr!("replace"), options])
+        }
     }
 
     pub fn seek(&self, id: u64, seconds: f64) -> Result<(), String> {

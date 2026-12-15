@@ -57,7 +57,7 @@ Maintainer: Media Manager <noreply@example.com>
 Section: graphics
 Priority: optional
 Installed-Size: $installed_size
-Depends: libgtk-4-1 (>= 4.12), libadwaita-1-0 (>= 1.5), libmpv2, libgtk-4-media-gstreamer, gstreamer1.0-plugins-good, gstreamer1.0-libav, ffmpeg, libc6, libgl1 | libegl1
+Depends: libgtk-4-1 (>= 4.12), libadwaita-1-0 (>= 1.5), libmpv2 (>= 0.37), libgtk-4-media-gstreamer, gstreamer1.0-plugins-good, gstreamer1.0-libav, ffmpeg, libc6, libgl1 | libegl1
 Description: Photo and video manager
  Browse folders with photo and video thumbnails, organize media into albums
  and tags, and play videos with the integrated mpv player.

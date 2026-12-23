@@ -26,8 +26,9 @@ use crate::{
 const RESUME_TIMEOUT: Duration = Duration::from_secs(3);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 const OVERLAY_TIMEOUT: Duration = Duration::from_secs(2);
-const SPEED_STEP: f64 = 0.25;
-const MAX_SPEED: f64 = 3.0;
+const SPEED_STEP: f64 = 0.1;
+const MIN_SPEED: f64 = 0.1;
+const MAX_SPEED: f64 = 100.0;
 const PREVIEW_REFINE_DELAY: Duration = Duration::from_millis(180);
 const PREVIEW_BUCKET_SECONDS: u64 = 2;
 const PREVIEW_DECODE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,12 +57,13 @@ const PLAYBACK_ACTIONS: &[(&str, &[&CStr])] = &[
     ("subtitle-down", &[cstr!("add"), cstr!("sub-pos"), cstr!("1")]),
     ("subtitle-larger", &[cstr!("add"), cstr!("sub-scale"), cstr!("0.1")]),
     ("subtitle-smaller", &[cstr!("add"), cstr!("sub-scale"), cstr!("-0.1")]),
+    ("screenshot", &[cstr!("screenshot")]),
     ("ab-loop", &[cstr!("ab-loop")]),
     ("deinterlace", &[cstr!("cycle"), cstr!("deinterlace")]),
-    ("pan-left", &[cstr!("add"), cstr!("video-pan-x"), cstr!("-0.05")]),
-    ("pan-right", &[cstr!("add"), cstr!("video-pan-x"), cstr!("0.05")]),
-    ("pan-up", &[cstr!("add"), cstr!("video-pan-y"), cstr!("-0.05")]),
-    ("pan-down", &[cstr!("add"), cstr!("video-pan-y"), cstr!("0.05")]),
+    ("pan-left", &[cstr!("add"), cstr!("video-pan-x"), cstr!("-0.01")]),
+    ("pan-right", &[cstr!("add"), cstr!("video-pan-x"), cstr!("0.01")]),
+    ("pan-up", &[cstr!("add"), cstr!("video-pan-y"), cstr!("-0.01")]),
+    ("pan-down", &[cstr!("add"), cstr!("video-pan-y"), cstr!("0.01")]),
     ("rotate-clockwise", &[
         cstr!("cycle-values"), cstr!("video-rotate"),
         cstr!("0"), cstr!("90"), cstr!("180"), cstr!("270"),
@@ -70,10 +72,94 @@ const PLAYBACK_ACTIONS: &[(&str, &[&CStr])] = &[
         cstr!("cycle-values"), cstr!("!reverse"), cstr!("video-rotate"),
         cstr!("0"), cstr!("90"), cstr!("180"), cstr!("270"),
     ]),
+    ("contrast-up", &[cstr!("add"), cstr!("contrast"), cstr!("1")]),
+    ("contrast-down", &[cstr!("add"), cstr!("contrast"), cstr!("-1")]),
+    ("contrast-reset", &[cstr!("set"), cstr!("contrast"), cstr!("0")]),
+    ("brightness-up", &[cstr!("add"), cstr!("brightness"), cstr!("1")]),
+    ("brightness-down", &[cstr!("add"), cstr!("brightness"), cstr!("-1")]),
+    ("brightness-reset", &[cstr!("set"), cstr!("brightness"), cstr!("0")]),
+    ("gamma-up", &[cstr!("add"), cstr!("gamma"), cstr!("1")]),
+    ("gamma-down", &[cstr!("add"), cstr!("gamma"), cstr!("-1")]),
+    ("gamma-reset", &[cstr!("set"), cstr!("gamma"), cstr!("0")]),
+    ("saturation-up", &[cstr!("add"), cstr!("saturation"), cstr!("1")]),
+    ("saturation-down", &[cstr!("add"), cstr!("saturation"), cstr!("-1")]),
+    ("saturation-reset", &[cstr!("set"), cstr!("saturation"), cstr!("0")]),
     ("zoom-in", &[cstr!("add"), cstr!("video-zoom"), cstr!("0.1")]),
     ("zoom-out", &[cstr!("add"), cstr!("video-zoom"), cstr!("-0.1")]),
     ("zoom-reset", &[cstr!("set"), cstr!("video-zoom"), cstr!("0")]),
 ];
+
+fn player_menu(items: &[(&str, &str)]) -> gio::Menu {
+    let menu = gio::Menu::new();
+    for (label, action) in items {
+        menu.append(Some(label), Some(&format!("player.{action}")));
+    }
+    menu
+}
+
+fn context_menu(speed: &gio::Menu) -> gtk::PopoverMenu {
+    let menu = player_menu(&[
+        ("Play/Pause (Space / Backspace)", "play-pause"),
+        ("Next (Shift+.)", "next"),
+        ("Previous (Shift+,)", "previous"),
+    ]);
+    menu.append_submenu(Some("Playback speed"), speed);
+    menu.append_section(None, &player_menu(&[
+        ("Open file (Ctrl+O)", "open-file"),
+        ("Open URL (Ctrl+Shift+O)", "open-url"),
+    ]));
+
+    let video = player_menu(&[
+        ("Deinterlace (D)", "deinterlace"),
+        ("Zoom in (Ctrl++)", "zoom-in"),
+        ("Zoom out (Ctrl+-)", "zoom-out"),
+        ("Reset zoom (Ctrl+0)", "zoom-reset"),
+        ("Screenshot (S)", "screenshot"),
+        ("Rotate clockwise (Ctrl+R)", "rotate-clockwise"),
+        ("Rotate counterclockwise (Ctrl+E)", "rotate-counterclockwise"),
+        ("Pan left (Ctrl+Alt+←)", "pan-left"),
+        ("Pan right (Ctrl+Alt+→)", "pan-right"),
+        ("Pan up (Ctrl+Alt+↑)", "pan-up"),
+        ("Pan down (Ctrl+Alt+↓)", "pan-down"),
+    ]);
+    video.append_submenu(Some("Adjustments"), &player_menu(&[
+        ("Increase contrast (1)", "contrast-up"),
+        ("Decrease contrast (2)", "contrast-down"),
+        ("Reset contrast (Ctrl+1)", "contrast-reset"),
+        ("Increase brightness (3)", "brightness-up"),
+        ("Decrease brightness (4)", "brightness-down"),
+        ("Reset brightness (Ctrl+3)", "brightness-reset"),
+        ("Increase gamma (5)", "gamma-up"),
+        ("Decrease gamma (6)", "gamma-down"),
+        ("Reset gamma (Ctrl+5)", "gamma-reset"),
+        ("Increase saturation (7)", "saturation-up"),
+        ("Decrease saturation (8)", "saturation-down"),
+        ("Reset saturation (Ctrl+7)", "saturation-reset"),
+    ]));
+    let tracks = gio::Menu::new();
+    tracks.append_submenu(Some("Video"), &video);
+    tracks.append_submenu(Some("Audio"), &player_menu(&[
+        ("Mute (M)", "mute"),
+        ("Volume up (9)", "volume-up"),
+        ("Volume down (0)", "volume-down"),
+        ("Next track (Shift+3)", "audio-next"),
+        ("Previous track (Shift+2)", "audio-previous"),
+    ]));
+    tracks.append_submenu(Some("Subtitles"), &player_menu(&[
+        ("Add external subtitle (Alt+S)", "subtitle-add"),
+        ("Larger (Ctrl+Z)", "subtitle-larger"),
+        ("Smaller (Ctrl+X)", "subtitle-smaller"),
+        ("Move up (R)", "subtitle-up"),
+        ("Move down (Shift+R)", "subtitle-down"),
+        ("Earlier (Z)", "subtitle-earlier"),
+        ("Later (Shift+Z)", "subtitle-later"),
+        ("Toggle subtitles (Ctrl+S)", "subtitle-toggle"),
+        ("Next track (J)", "subtitle-next"),
+        ("Previous track (Shift+J)", "subtitle-previous"),
+    ]));
+    menu.append_section(None, &tracks);
+    gtk::PopoverMenu::from_model(Some(&menu))
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct StreamUrl {
@@ -237,6 +323,8 @@ impl LibraryPlayer {
             move |_| {
                 player.closed.set(true);
                 player.release();
+                // Detach while the window is alive; GTK reports criticals if this waits for Drop.
+                player.context_menu.unparent();
                 if let Some(grid) = weak_grid.upgrade() {
                     grid.grab_focus();
                 }
@@ -329,6 +417,9 @@ struct Media {
     time: Option<f64>,
     duration: Option<f64>,
     seekable: Option<bool>,
+    has_subtitle: bool,
+    chapter: i64,
+    chapters: i64,
     buffering: bool,
     seek: Option<Seek>,
     last_saved: Option<i64>,
@@ -403,6 +494,8 @@ struct Player {
     last_interaction: Cell<Instant>,
     area: gtk::GLArea,
     header: adw::HeaderBar,
+    header_visible: Cell<bool>,
+    context_menu: gtk::PopoverMenu,
     status: gtk::Label,
     revealer: gtk::Revealer,
     panel: gtk::Box,
@@ -476,11 +569,14 @@ impl Player {
         volume.set_size_request(80, -1);
         volume.set_value(100.0);
         let speed = gtk::MenuButton::new();
-        speed.set_tooltip_text(Some("Playback speed ([ / ] / Backspace)"));
-        let speed_menu = gio::Menu::new();
-        speed_menu.append(Some("Slower ([)"), Some("player.speed-down"));
-        speed_menu.append(Some("Normal speed (Backspace)"), Some("player.speed-reset"));
-        speed_menu.append(Some("Faster (])"), Some("player.speed-up"));
+        speed.set_tooltip_text(Some("Playback speed ([ / ])"));
+        let speed_menu = player_menu(&[
+            ("Faster (])", "speed-up"),
+            ("Slower ([)", "speed-down"),
+            ("Normal speed", "speed-reset"),
+        ]);
+        let context_menu = context_menu(&speed_menu);
+        context_menu.set_parent(&area);
         speed.set_menu_model(Some(&speed_menu));
         let fullscreen = gtk::Button::new();
         button_label(&fullscreen, "view-fullscreen-symbolic", "Fullscreen (F)");
@@ -582,6 +678,7 @@ impl Player {
             preview,
             volume_drag: Cell::new(false),
             last_interaction: Cell::new(Instant::now()),
+            header_visible: Cell::new(true), context_menu,
             area, header, status, revealer, panel, seek, time, play, previous, next,
             playlist_toggle, playlist_panel, playlist_view: playlist_view.clone(),
             playlist_selection, playlist_names, mute, volume, speed, fullscreen, item_controls,
@@ -635,6 +732,8 @@ impl Player {
         self.add_action(&actions, "seek-forward", |p| p.seek_relative(5.0));
         self.add_action(&actions, "seek-backward-medium", |p| p.seek_relative(-15.0));
         self.add_action(&actions, "seek-forward-medium", |p| p.seek_relative(15.0));
+        self.add_action(&actions, "seek-backward-long", |p| p.seek_relative(-30.0));
+        self.add_action(&actions, "seek-forward-long", |p| p.seek_relative(30.0));
         self.add_action(&actions, "restart", |p| p.restart());
         self.add_action(&actions, "stop", |p| p.stop());
         self.add_action(&actions, "resume-position", |p| p.seek_to_resume());
@@ -643,13 +742,41 @@ impl Player {
         self.add_action(&actions, "speed-up", |p| p.step_speed(SPEED_STEP));
         self.add_action(&actions, "volume-up", |p| p.change_volume(p.volume.value() + 5.0));
         self.add_action(&actions, "volume-down", |p| p.change_volume(p.volume.value() - 5.0));
-        self.add_action(&actions, "mute", |p| p.command(&[cstr!("cycle"), cstr!("mute")]));
+        self.add_action(&actions, "mute", |p| p.command(&[cstr!("osd-msg"), cstr!("cycle"), cstr!("mute")]));
         self.add_action(&actions, "previous", |p| p.navigate(false));
         self.add_action(&actions, "next", |p| p.navigate(true));
         self.add_action(&actions, "playlist", |p| {
             if p.playlist_toggle.is_sensitive() {
                 p.playlist_toggle.set_active(!p.playlist_toggle.is_active());
             }
+        });
+        self.add_action(&actions, "open-file", |p| p.choose_file(false));
+        self.add_action(&actions, "subtitle-add", |p| p.choose_file(true));
+        self.add_action(&actions, "open-url", |p| {
+            let Some(window) = p.window.upgrade() else { return };
+            let weak = Rc::downgrade(p);
+            prompt_stream_url(&window, move |url| {
+                if let Some(player) = weak.upgrade().filter(|player| !player.closed.get()) {
+                    player.open_stream(url);
+                }
+            });
+        });
+        self.add_action(&actions, "quit", |p| {
+            // The library's close handler closes the player and checkpoints playback.
+            if let Some(window) = p.window.upgrade() {
+                let main = window.transient_for().unwrap_or_else(|| window.upcast());
+                // Closing now would destroy the window that is still handling this key.
+                glib::idle_add_local_once(move || main.close());
+            }
+        });
+        self.add_action(&actions, "header", |p| {
+            p.header_visible.set(!p.header_visible.get());
+            if let Some(window) = p.window.upgrade() {
+                p.header.set_visible(p.header_visible.get() && !window.is_fullscreen());
+            }
+        });
+        self.add_action(&actions, "context-menu", |p| {
+            p.popup_menu(p.area.width() / 2, p.area.height() / 2);
         });
         self.add_action(&actions, "fullscreen", |p| p.toggle_fullscreen());
         self.add_action(&actions, "exit-fullscreen", |p| {
@@ -658,7 +785,8 @@ impl Player {
             }
         });
         for &(name, command) in PLAYBACK_ACTIONS {
-            self.add_action(&actions, name, move |p| p.media_command(command));
+            let command: Vec<_> = std::iter::once(cstr!("osd-msg")).chain(command.iter().copied()).collect();
+            self.add_action(&actions, name, move |p| p.media_command(&command));
         }
         self.play.set_action_name(Some("player.play-pause"));
         self.previous.set_action_name(Some("player.previous"));
@@ -673,7 +801,7 @@ impl Player {
         window.connect_notify_local(Some("fullscreened"), move |window, _| {
             if let Some(player) = weak.upgrade() {
                 let full = window.is_fullscreen();
-                player.header.set_visible(!full);
+                player.header.set_visible(player.header_visible.get() && !full);
                 let (icon, label) = if full {
                     ("view-restore-symbolic", "Exit fullscreen (Esc)")
                 } else {
@@ -696,18 +824,39 @@ impl Player {
         let video_click = gtk::GestureClick::new();
         video_click.set_button(0);
         let weak = Rc::downgrade(self);
-        video_click.connect_pressed(move |gesture, _, _, _| {
+        video_click.connect_pressed(move |gesture, count, _, _| {
             if let Some(player) = weak.upgrade() {
                 player.area.grab_focus();
+                player.reveal();
                 match gesture.current_button() {
-                    gdk::BUTTON_PRIMARY => player.step_speed(-SPEED_STEP),
-                    gdk::BUTTON_SECONDARY => player.step_speed(SPEED_STEP),
-                    gdk::BUTTON_MIDDLE => player.play_pause(),
+                    gdk::BUTTON_PRIMARY => {
+                        // React on the first press; the second one undoes it and goes fullscreen.
+                        player.play_pause();
+                        if count % 2 == 0 {
+                            player.toggle_fullscreen();
+                        }
+                    }
+                    gdk::BUTTON_MIDDLE => { let _ = player.area.activate_action("player.mute", None); }
+                    8 => player.seek_relative(-5.0),
+                    9 => player.seek_relative(5.0),
                     _ => {}
                 }
             }
         });
+        // Open on release: the menu's grab would swallow it and leave the gesture stuck.
+        let weak = Rc::downgrade(self);
+        video_click.connect_released(move |gesture, _, x, y| {
+            if let Some(player) = weak.upgrade().filter(|_| gesture.current_button() == gdk::BUTTON_SECONDARY) {
+                player.popup_menu(x as i32, y as i32);
+            }
+        });
         self.area.add_controller(video_click);
+        let weak = Rc::downgrade(self);
+        self.context_menu.connect_closed(move |_| {
+            if let Some(player) = weak.upgrade() {
+                player.reveal();
+            }
+        });
 
         let scroll = gtk::EventControllerScroll::new(
             gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
@@ -728,7 +877,10 @@ impl Player {
         tab.connect_key_pressed(move |_, key, _, modifiers| {
             let Some(player) = weak.upgrade() else { return glib::Propagation::Proceed };
             // Scales also bind Page Up/Down. Keep chapter navigation available from controls.
-            if matches!(key, gdk::Key::Page_Up | gdk::Key::Page_Down)
+            if player.context_menu.is_visible() {
+                return glib::Propagation::Proceed;
+            }
+            if matches!(key, gdk::Key::Page_Up | gdk::Key::Page_Down | gdk::Key::Menu)
                 || (matches!(key, gdk::Key::Left | gdk::Key::Right)
                     && modifiers.intersects(gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::CONTROL_MASK))
                 || (key == gdk::Key::Escape && player.preview.is_visible())
@@ -759,7 +911,7 @@ impl Player {
         let weak = Rc::downgrade(self);
         activity::connect_shortcuts(window, move |edit| {
             weak.upgrade().is_some_and(|player| {
-                if player.item_controls.edit(edit) {
+                if matches!(edit, activity::Edit::Favorite) && player.item_controls.edit(edit) {
                     player.reveal();
                     true
                 } else {
@@ -811,7 +963,7 @@ impl Player {
         self.volume.add_controller(drag);
     }
 
-    fn add_action(self: &Rc<Self>, group: &gio::SimpleActionGroup, name: &str, run: impl Fn(&Self) + 'static) {
+    fn add_action(self: &Rc<Self>, group: &gio::SimpleActionGroup, name: &str, run: impl Fn(&Rc<Self>) + 'static) {
         let action = gio::SimpleAction::new(name, None);
         let weak = Rc::downgrade(self);
         action.connect_activate(move |_, _| {
@@ -821,6 +973,65 @@ impl Player {
             }
         });
         group.add_action(&action);
+    }
+
+    fn popup_menu(&self, x: i32, y: i32) {
+        self.preview.dismiss();
+        self.context_menu.set_pointing_to(Some(&gdk::Rectangle::new(x, y, 1, 1)));
+        self.context_menu.popup();
+    }
+
+    fn choose_file(self: &Rc<Self>, subtitle: bool) {
+        let Some(window) = self.window.upgrade() else { return };
+        let filter = gtk::FileFilter::new();
+        let session = if subtitle {
+            let state = self.state.borrow();
+            let Some(media) = state.media.as_ref().filter(|m| m.ready && !m.ended) else { return };
+            filter.set_name(Some("Subtitles"));
+            for suffix in ["srt", "ass", "ssa", "sub", "vtt"] {
+                filter.add_suffix(suffix);
+            }
+            Some(media.load_id)
+        } else {
+            filter.set_name(Some("Videos"));
+            filter.add_mime_type("video/*");
+            None
+        };
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk::FileDialog::new();
+        dialog.set_filters(Some(&filters));
+        let weak = Rc::downgrade(self);
+        dialog.open(Some(&window), gio::Cancellable::NONE, move |result| {
+            let Some(player) = weak.upgrade().filter(|p| !p.closed.get()) else { return };
+            let file = match result {
+                Ok(file) => file,
+                Err(error) => {
+                    if !error.matches(gtk::DialogError::Dismissed) && !error.matches(gtk::DialogError::Cancelled) {
+                        eprintln!("Could not select a file: {error}");
+                        (player.feedback)("Could not select a file");
+                    }
+                    return;
+                }
+            };
+            let Some(path) = file.path() else {
+                (player.feedback)("Choose a local file");
+                return;
+            };
+            if let Some(id) = session {
+                if player.state.borrow().media.as_ref().is_some_and(|m| m.load_id == id) {
+                    if let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) {
+                        player.media_command(&[cstr!("sub-add"), &path, cstr!("select")]);
+                    }
+                }
+            } else {
+                player.recent_playlist.set(false);
+                player.state.borrow_mut().playlist = vec![path.clone()];
+                player.refresh_playlist();
+                player.request(path);
+            }
+            player.area.grab_focus();
+        });
     }
 
     fn connect_scrub(self: &Rc<Self>) {
@@ -1032,15 +1243,11 @@ impl Player {
         let control = modifiers.contains(Mods::CONTROL_MASK);
         let alt = modifiers.contains(Mods::ALT_MASK);
         let action = match (control, alt, shift, key) {
-            (true, false, true, Key::o | Key::O) => {
-                let weak = Rc::downgrade(self);
-                prompt_stream_url(&window, move |url| {
-                    if let Some(player) = weak.upgrade().filter(|player| !player.closed.get()) {
-                        player.open_stream(url);
-                    }
-                });
-                return glib::Propagation::Stop;
-            }
+            (true, false, true, Key::o | Key::O) => "open-url",
+            (true, false, false, Key::o | Key::O) => "open-file",
+            (true, false, false, Key::q | Key::Q) => "quit",
+            (true, false, false, Key::h | Key::H) => "header",
+            (false, true, false, Key::s | Key::S) => "subtitle-add",
             (true, true, false, Key::Left) => "pan-left",
             (true, true, false, Key::Right) => "pan-right",
             (true, true, false, Key::Up) => "pan-up",
@@ -1049,8 +1256,19 @@ impl Player {
             (true, false, _, Key::plus | Key::KP_Add) => "zoom-in",
             (true, false, false, Key::minus | Key::KP_Subtract) => "zoom-out",
             (true, false, false, Key::_0 | Key::KP_0) => "zoom-reset",
-            (true, false, false, Key::Left) => "subtitle-seek-backward",
-            (true, false, false, Key::Right) => "subtitle-seek-forward",
+            (true, false, false, Key::_1 | Key::KP_1) => "contrast-reset",
+            (true, false, false, Key::_3 | Key::KP_3) => "brightness-reset",
+            (true, false, false, Key::_5 | Key::KP_5) => "gamma-reset",
+            (true, false, false, Key::_7 | Key::KP_7) => "saturation-reset",
+            (true, false, false, Key::Left | Key::Right) => {
+                let selected = self.state.borrow().media.as_ref().is_some_and(|m| m.has_subtitle);
+                match (selected, key == Key::Right) {
+                    (true, true) => "subtitle-seek-forward",
+                    (true, false) => "subtitle-seek-backward",
+                    (false, true) => "seek-forward",
+                    (false, false) => "seek-backward",
+                }
+            }
             (true, false, false, Key::s | Key::S) => "subtitle-toggle",
             (true, false, false, Key::z | Key::Z) => "subtitle-larger",
             (true, false, false, Key::x | Key::X) => "subtitle-smaller",
@@ -1067,19 +1285,39 @@ impl Player {
             (false, false, true, Key::r | Key::R) => "subtitle-down",
             (false, false, false, Key::space)
                 if !focus.as_ref().is_some_and(|widget| widget.is::<gtk::Button>()) => "play-pause",
-            (false, false, false, Key::AudioPlay) => "play-pause",
+            (false, false, false, Key::AudioPlay | Key::BackSpace) => "play-pause",
             (false, false, false, Key::AudioPause) => "pause",
             (false, false, false, Key::AudioStop | Key::Stop) => "stop",
             (false, false, false, Key::AudioPrev) => "previous",
             (false, false, false, Key::AudioNext | Key::n | Key::N) => "next",
+            (false, false, false, Key::_1 | Key::KP_1) => "contrast-up",
+            (false, false, false, Key::_2 | Key::KP_2) => "contrast-down",
+            (false, false, false, Key::_3 | Key::KP_3) => "brightness-up",
+            (false, false, false, Key::_4 | Key::KP_4) => "brightness-down",
+            (false, false, false, Key::_5 | Key::KP_5) => "gamma-up",
+            (false, false, false, Key::_6 | Key::KP_6) => "gamma-down",
+            (false, false, false, Key::_7 | Key::KP_7) => "saturation-up",
+            (false, false, false, Key::_8 | Key::KP_8) => "saturation-down",
+            (false, false, false, Key::_9 | Key::KP_9) => "volume-up",
+            (false, false, false, Key::_0 | Key::KP_0) => "volume-down",
+            (false, false, false, Key::s | Key::S) => "screenshot",
+            (false, false, false, Key::Menu) => "context-menu",
             (false, false, false, Key::F5) => "restart",
             (false, false, false, Key::comma) => "frame-backward",
             (false, false, false, Key::period) => "frame-forward",
             (false, false, false, Key::Page_Down) => "chapter-previous",
-            (false, false, false, Key::Page_Up) => "chapter-next",
+            (false, false, false, Key::Page_Up) => {
+                let state = self.state.borrow();
+                let Some(media) = state.media.as_ref().filter(|m| m.ready && !m.ended) else {
+                    return glib::Propagation::Stop;
+                };
+                let Some(action) = page_up_action(media.chapter, media.chapters) else {
+                    return glib::Propagation::Stop;
+                };
+                action
+            }
             (false, false, false, Key::bracketleft) => "speed-down",
             (false, false, false, Key::bracketright) => "speed-up",
-            (false, false, false, Key::BackSpace) => "speed-reset",
             (false, false, false, Key::f | Key::F) => "fullscreen",
             (false, false, false, Key::m | Key::M) => "mute",
             (false, false, false, Key::p | Key::P) => "playlist",
@@ -1097,8 +1335,8 @@ impl Player {
                 if !focus.as_ref().is_some_and(|widget| widget.is::<gtk::Scale>()) => match key {
                     Key::Left => "seek-backward",
                     Key::Right => "seek-forward",
-                    Key::Up => "volume-up",
-                    _ => "volume-down",
+                    Key::Up => "seek-forward-long",
+                    _ => "seek-backward-long",
                 },
             _ => return glib::Propagation::Proceed,
         };
@@ -1152,6 +1390,7 @@ impl Player {
     }
 
     fn release(&self) {
+        self.context_menu.popdown();
         self.preview.reset();
         self.seek_pointer_x.set(None);
         if let Some(timer) = self.timer.borrow_mut().take() {
@@ -1326,6 +1565,7 @@ impl Player {
                     resume_from_recent: recent.is_some(),
                     entry: None, loaded: None, started: false, ready: false, ended: false,
                     trashed: false, stop_pending: false, time: None, duration: None, seekable: None,
+                    has_subtitle: false, chapter: -1, chapters: 0,
                     buffering: false,
                     seek: None,
                     last_saved: saved_resume, last_checkpoint: Instant::now(),
@@ -1421,7 +1661,10 @@ impl Player {
             Event::Loaded if media.entry.is_some() && media.loaded.is_none() => {
                 media.loaded = Some(Instant::now());
                 if let Some(engine) = self.engine.borrow().as_ref() {
-                    for property in [Property::Time, Property::Duration, Property::Seekable] {
+                    for property in [
+                        Property::Time, Property::Duration, Property::Seekable,
+                        Property::Sid, Property::Chapter, Property::Chapters,
+                    ] {
                         if let Err(error) = engine.observe(media.load_id, property) {
                             eprintln!("Could not observe playback property: {error}");
                         }
@@ -1452,6 +1695,9 @@ impl Player {
                             media.last_observed_duration = media.duration;
                         }
                     }
+                    Property::Sid => media.has_subtitle = value.is_some_and(|sid| sid > 0.0),
+                    Property::Chapter => media.chapter = value.unwrap_or(-1.0) as i64,
+                    Property::Chapters => media.chapters = value.unwrap_or(0.0) as i64,
                     Property::Seekable => media.seekable = value.map(|value| value != 0.0),
                     Property::CachePaused if media.source.is_stream() => {
                         media.buffering = value.is_some_and(|value| value != 0.0);
@@ -1609,6 +1855,7 @@ impl Player {
         let playing = !state.paused && state.media.as_ref().is_some_and(|m| m.ready && !m.ended);
         self.revealer.set_reveal_child(!window.is_fullscreen() || !playing || controls_focused
             || self.scrub.get().is_some() || self.volume_drag.get() || self.preview.is_visible()
+            || self.context_menu.is_visible()
             || self.speed.popover().is_some_and(|popover| popover.is_visible())
             || self.last_interaction.get().elapsed() < OVERLAY_TIMEOUT);
         drop(state);
@@ -1851,12 +2098,12 @@ impl Player {
 
     fn step_speed(&self, delta: f64) {
         let speed = self.state.borrow().requested_speed();
-        self.set_speed(speed + delta);
+        self.set_speed(stepped_speed(speed, delta));
     }
 
     fn set_speed(&self, speed: f64) {
         self.reveal();
-        let speed = speed.clamp(SPEED_STEP, MAX_SPEED);
+        let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
         let mut state = self.state.borrow_mut();
         if !state.media.as_ref().is_some_and(|media| media.ready && !media.ended)
             || speed == state.requested_speed()
@@ -1865,7 +2112,7 @@ impl Player {
         }
         let id = self.next_id();
         let value = CString::new(speed.to_string()).expect("number contains no NUL");
-        match self.send(id, &[cstr!("set"), cstr!("speed"), &value]) {
+        match self.send(id, &[cstr!("osd-msg"), cstr!("set"), cstr!("speed"), &value]) {
             Ok(()) => {
                 state.pending_speed = Some((id, speed));
                 self.sync_speed_label(speed);
@@ -1889,7 +2136,7 @@ impl Player {
         let volume = volume.clamp(0.0, 100.0);
         if let Ok(value) = CString::new(format!("{volume:.0}")) {
             self.state.borrow_mut().volume = volume;
-            self.command(&[cstr!("set"), cstr!("volume"), &value]);
+            self.command(&[cstr!("osd-msg"), cstr!("set"), cstr!("volume"), &value]);
             self.sync_controls();
         }
     }
@@ -2242,4 +2489,45 @@ fn button_label(button: &gtk::Button, icon: &str, label: &str) {
 
 fn milliseconds(seconds: f64) -> i64 {
     (seconds * 1000.0).round() as i64
+}
+
+fn page_up_action(chapter: i64, chapters: i64) -> Option<&'static str> {
+    (chapters > 0).then(|| if chapter == chapters - 1 { "next" } else { "chapter-next" })
+}
+
+/// Snaps to one decimal so repeated steps do not drift to 1.2000000000000002.
+fn stepped_speed(speed: f64, delta: f64) -> f64 {
+    (((speed + delta) * 10.0).round() / 10.0).clamp(MIN_SPEED, MAX_SPEED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_up_only_advances_files_on_the_last_chapter() {
+        assert_eq!(page_up_action(-1, 0), None);
+        assert_eq!(page_up_action(-1, 1), Some("chapter-next"));
+        assert_eq!(page_up_action(0, 2), Some("chapter-next"));
+        assert_eq!(page_up_action(1, 2), Some("next"));
+    }
+
+    #[test]
+    fn speed_steps_stay_on_tenths_within_limits() {
+        let mut speed = 1.0;
+        for expected in ["1.1", "1.2", "1.3", "1.4"] {
+            speed = stepped_speed(speed, SPEED_STEP);
+            assert_eq!(speed.to_string(), expected);
+        }
+        for _ in 0..40 {
+            speed = stepped_speed(speed, -SPEED_STEP);
+        }
+        assert_eq!(speed, MIN_SPEED);
+        assert!(stepped_speed(speed, SPEED_STEP) > speed);
+        for _ in 0..1000 {
+            speed = stepped_speed(speed, SPEED_STEP);
+        }
+        assert_eq!(speed, MAX_SPEED);
+        assert_eq!(stepped_speed(speed, -SPEED_STEP).to_string(), "99.9");
+    }
 }

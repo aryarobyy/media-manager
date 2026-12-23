@@ -160,7 +160,10 @@ impl Controls {
         let labels: Vec<_> = (1..=5).map(|rating| {
             let button = gtk::Button::new();
             let label = gtk::Label::new(Some("☆"));
-            let description = format!("Toggle {rating}-star rating ({rating})");
+            let mut description = format!("Toggle {rating}-star rating");
+            if compact {
+                description.push_str(&format!(" ({rating})"));
+            }
             button.set_child(Some(&label));
             button.set_tooltip_text(Some(&description));
             button.update_property(&[gtk::accessible::Property::Label(&description)]);

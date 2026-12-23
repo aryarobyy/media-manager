@@ -37,7 +37,7 @@ Aplikasi manajemen foto & video native Linux (Rust + GTK4 + libadwaita).
 - Favorit dan rating 1–5 bintang dari thumbnail, menu item, atau player. Gunakan H untuk favorit dan 0 untuk menghapus rating. Sidebar menampilkan Favorit dan item dengan rating minimal 4 bintang.
 - Riwayat 200 video terakhir dengan indikator progres, posisi berhenti, dan status sudah ditonton. Buka video dari riwayat untuk melanjutkan pemutaran.
 - Rename, pindah, buang ke Trash (dengan konfirmasi)
-- Player video bawaan berbasis libmpv dengan preview timeline, kecepatan 0,25× sampai 3×, shortcut keyboard, dan lanjut dari posisi terakhir
+- Player video bawaan berbasis libmpv dengan preview timeline, kecepatan per 0,1×, screenshot, shortcut keyboard, dan lanjut dari posisi terakhir
 - Buka tautan video HTTP dan HTTPS langsung dari menu atau dengan `Ctrl+Shift+O`, termasuk MP4 dan HLS
 
 Rencana lanjutan ada di [FEATURES.md](FEATURES.md), [UI.md](UI.md), dan [PLAYER.md](PLAYER.md).
@@ -94,7 +94,7 @@ Data tersimpan di:
 
 ## Shortcut player
 
-Klik kiri pada gambar video untuk memperlambat dan klik kanan untuk mempercepat. Gunakan `[` / `]` untuk mengatur kecepatan dari keyboard dan `Backspace` untuk kembali ke 1×. Lihat [panduan player](PANDUAN.md#player-video) untuk daftar pintasan lainnya.
+Kontrol player mengikuti bawaan Haruna. Klik kiri pada video untuk play / pause, dobel-klik untuk fullscreen, dan klik kanan untuk membuka menu. Gunakan `[` / `]` untuk mengatur kecepatan 0,1× per tekan. Berbeda dari Haruna, `Backspace` di sini untuk play / pause. Lihat [panduan player](PANDUAN.md#player-video) untuk daftar pintasan lainnya.
 
 ## Troubleshooting
 

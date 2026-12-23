@@ -85,43 +85,56 @@ Sidebar **Timeline** mengelompokkan file per bulan. **Albums** dan **Tags** beri
 
 Untuk streaming, pilih **Buka URL Video** dari menu **☰** atau tekan `Ctrl+Shift+O`. Tempel tautan langsung HTTP atau HTTPS, misalnya ke file MP4 atau playlist HLS `.m3u8`, lalu pilih **Buka**. Tombol seek tersedia jika stream mendukungnya. Riwayat dan posisi tersimpan berlaku untuk file lokal.
 
+Tombol dan mouse mengikuti bawaan [Haruna](https://haruna.kde.org), kecuali `Backspace`: di sini untuk play / pause, di Haruna untuk kembali ke 1×.
+
 | Tombol atau gestur | Fungsi |
 |---|---|
+| `Ctrl+O` | Buka file video |
 | `Ctrl+Shift+O` | Buka tautan langsung video atau stream |
-| `Space` atau klik tengah pada video | Play / pause |
-| `[` / `]` atau klik kiri / kanan pada video | Perlambat / percepat 0,25× per klik atau tekan, dalam rentang 0,25×–3× |
-| `Backspace` | Kembali ke 1× |
-| `←` / `→` | Mundur / maju 5 detik |
+| `Space`, `Backspace`, atau klik kiri pada video | Play / pause |
+| Dobel-klik pada video | Fullscreen |
+| Klik kanan pada video atau tombol `Menu` | Buka menu |
+| `[` / `]` | Perlambat / percepat 0,1× |
+| `←` / `→` atau tombol back / forward mouse | Mundur / maju 5 detik |
 | `Shift+←` / `Shift+→` | Mundur / maju 15 detik |
-| `↑` / `↓` atau roda mouse di atas video | Naikkan / turunkan volume |
-| `M` | Mute |
+| `↓` / `↑` | Mundur / maju 30 detik |
+| `9` / `0` atau roda mouse di atas video | Naikkan / turunkan volume |
+| `M` atau klik tengah pada video | Mute |
+| `S` | Screenshot, tersimpan di folder Pictures |
 | `F` | Fullscreen |
 | `Esc` | Keluar fullscreen |
 | `P` | Tampilkan / sembunyikan playlist |
 | `Shift+.` atau `N` | Video berikutnya |
 | `Shift+,` | Video sebelumnya |
-| `Page Up` / `Page Down` | Chapter berikutnya / sebelumnya |
+| `Page Up` / `Page Down` | Chapter berikutnya / sebelumnya. Di chapter terakhir, `Page Up` membuka video berikutnya |
 | `.` / `,` | Maju / mundur satu frame |
 | `F5` | Kembali ke awal video |
 | Tombol media **Stop** | Hentikan playback. Tekan `Space` untuk melanjutkan pemutaran |
 | `Ctrl+Shift+P` | Lompat ke posisi yang tersimpan |
 | `L` | Tandai awal, tandai akhir, lalu hapus pengulangan A–B |
-| `H`, `1` – `5`, `0` | Favorit dan rating, sama seperti di library |
+| `H` | Favorit. Untuk rating, klik bintang di bilah kontrol |
+| `Ctrl+H` | Tampilkan / sembunyikan bilah judul |
+| `Ctrl+Q` | Keluar dari aplikasi |
 
 Angka kecepatan di bilah kontrol juga membuka menu untuk memperlambat, mempercepat, atau kembali ke 1×.
 
 | Tombol | Fungsi |
 |---|---|
 | `Shift+2` / `Shift+3` | Track audio sebelumnya / berikutnya |
+| `Alt+S` | Tambah file subtitle |
 | `Ctrl+S` | Tampilkan / sembunyikan subtitle |
 | `Shift+J` / `J` | Track subtitle sebelumnya / berikutnya |
-| `Ctrl+←` / `Ctrl+→` | Cue subtitle sebelumnya / berikutnya |
+| `Ctrl+←` / `Ctrl+→` | Cue subtitle sebelumnya / berikutnya, atau 5 detik jika tidak ada subtitle |
 | `Z` / `Shift+Z` | Majukan / tunda waktu tampil subtitle |
 | `R` / `Shift+R` | Naikkan / turunkan posisi subtitle |
 | `Ctrl+Z` / `Ctrl+X` | Perbesar / perkecil subtitle |
 | `Ctrl+R` / `Ctrl+E` | Putar gambar searah / berlawanan arah jarum jam |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Perbesar / perkecil / reset zoom |
 | `Ctrl+Alt+panah` | Geser gambar |
+| `1` / `2` / `Ctrl+1` | Naikkan / turunkan / reset kontras |
+| `3` / `4` / `Ctrl+3` | Naikkan / turunkan / reset kecerahan |
+| `5` / `6` / `Ctrl+5` | Naikkan / turunkan / reset gamma |
+| `7` / `8` / `Ctrl+7` | Naikkan / turunkan / reset saturasi |
 | `D` | Aktifkan / nonaktifkan deinterlace |
 
 Arahkan kursor ke timeline untuk melihat cuplikan. Saat kursor diam, pemutar memperbarui cuplikan ke posisi yang lebih dekat dengan kursor. Posisi terakhir setiap video disimpan otomatis, jadi video yang dibuka lagi akan lanjut dari situ.

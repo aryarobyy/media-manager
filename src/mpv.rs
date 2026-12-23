@@ -45,6 +45,7 @@ const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 const MPV_EVENT_QUEUE_OVERFLOW: c_int = 24;
 
+const MPV_FORMAT_STRING: c_int = 1;
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_DOUBLE: c_int = 5;
 const MPV_END_FILE_REASON_EOF: c_int = 0;
@@ -171,6 +172,9 @@ pub enum Property {
     Mute,
     Speed,
     CachePaused,
+    Sid,
+    Chapter,
+    Chapters,
 }
 
 impl Property {
@@ -184,12 +188,15 @@ impl Property {
             Self::Mute => (cstr!("mute"), MPV_FORMAT_FLAG),
             Self::Speed => (cstr!("speed"), MPV_FORMAT_DOUBLE),
             Self::CachePaused => (cstr!("paused-for-cache"), MPV_FORMAT_FLAG),
+            Self::Sid => (cstr!("sid"), MPV_FORMAT_STRING),
+            Self::Chapter => (cstr!("chapter"), MPV_FORMAT_DOUBLE),
+            Self::Chapters => (cstr!("chapters"), MPV_FORMAT_DOUBLE),
         }
     }
 
     fn from_name(name: &CStr) -> Option<Self> {
         [Self::Pause, Self::Time, Self::Duration, Self::Seekable, Self::Volume, Self::Mute,
-            Self::Speed, Self::CachePaused]
+            Self::Speed, Self::CachePaused, Self::Sid, Self::Chapter, Self::Chapters]
             .into_iter()
             .find(|property| property.spec().0 == name)
     }
@@ -492,6 +499,12 @@ impl Mpv {
             (cstr!("ytdl"), cstr!("no")),
             (cstr!("idle"), cstr!("yes")),
             (cstr!("volume-max"), cstr!("100")),
+            (cstr!("screenshot-format"), cstr!("jpg")),
+            // %n picks the next free number, so an existing file is never overwritten.
+            (cstr!("screenshot-template"), cstr!("%F-%n")),
+            // Commands carry the `osd-msg` prefix to show the changed value on the video.
+            (cstr!("osd-font-size"), cstr!("30")),
+            (cstr!("osd-duration"), cstr!("2000")),
             // Keep the default distinction between a local file and a network stream.
             (cstr!("demuxer-max-bytes"), cstr!("48MiB")),
             (cstr!("demuxer-max-back-bytes"), cstr!("12MiB")),
@@ -499,6 +512,9 @@ impl Mpv {
         ] {
             set_option(name, value)?;
         }
+        let pictures = glib::user_special_dir(glib::UserDirectory::Pictures).unwrap_or_else(glib::home_dir);
+        let pictures = CString::new(pictures.as_os_str().as_bytes()).map_err(|error| error.to_string())?;
+        set_option(cstr!("screenshot-directory"), &pictures)?;
         let debug = std::env::var_os("MM_MPV_LOG").as_deref() == Some(OsStr::new("1"));
         if debug {
             set_option(cstr!("terminal"), cstr!("yes"))?;
@@ -606,6 +622,12 @@ impl Mpv {
                         None
                     } else {
                         match property.format {
+                            MPV_FORMAT_STRING => {
+                                // String events hold a char **. Only numeric sid values select a track.
+                                let sid = *property.data.cast::<*const c_char>();
+                                sid.as_ref().and_then(|_| CStr::from_ptr(sid).to_str().ok()?.parse::<u32>().ok())
+                                    .map(f64::from)
+                            }
                             MPV_FORMAT_FLAG => Some(f64::from(*property.data.cast::<c_int>())),
                             MPV_FORMAT_DOUBLE => Some(*property.data.cast::<c_double>()),
                             _ => None,

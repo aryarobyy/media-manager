@@ -4,11 +4,17 @@
 
 Panduan lengkap langkah demi langkah (install, cara pakai, shortcut, update, troubleshooting): **[PANDUAN.md](PANDUAN.md)**.
 
-Untuk Ubuntu 24.04+, Debian 13, Linux Mint 22, dan Pop!_OS 24.04, unduh `.deb` yang sesuai dengan arsitektur sistem dari [Releases](https://github.com/aryarobyy/media-manager/releases). Klik dua kali file tersebut, atau jalankan perintah ini dari folder unduhan:
+Untuk Ubuntu 24.04+, Debian 13, Linux Mint 22, dan Pop!_OS 24.04 (amd64). Daftarkan repo apt-nya sekali, lalu pasang:
 
 ```bash
-sudo apt install ./media-manager_*.deb
+sudo wget -O /etc/apt/sources.list.d/media-manager.sources https://github.com/aryarobyy/media-manager/releases/latest/download/media-manager.sources
 ```
+
+```bash
+sudo apt update && sudo apt install media-manager
+```
+
+Versi baru ikut terpasang lewat `sudo apt upgrade`. Bisa juga tanpa repo: unduh `.deb` dari [Releases](https://github.com/aryarobyy/media-manager/releases) lalu klik dua kali.
 
 Buka **Media Manager** dari menu aplikasi. Untuk mencopotnya:
 
@@ -25,6 +31,22 @@ Di Ubuntu, pasang dependensi build di bagian [Development](#development), lalu j
 ```
 
 Paket `.deb` akan dibuat di `target/deb/`.
+
+### Merilis versi baru
+
+Naikkan `version` di `Cargo.toml`, commit, lalu push tag `v<versi>`. GitHub Actions membuat `.deb` dan indeks apt bertanda tangan, lalu menerbitkannya di Releases.
+
+Penandatanganan memakai secret repo `APT_SIGNING_KEY`. Buat kuncinya sekali saja di Linux:
+
+```bash
+gpg --batch --passphrase '' --quick-gen-key "Media Manager apt" ed25519 sign never
+```
+
+```bash
+gpg --armor --export-secret-keys "Media Manager apt"
+```
+
+Simpan seluruh keluaran perintah kedua sebagai secret `APT_SIGNING_KEY` di **Settings → Secrets and variables → Actions**. Jangan commit atau bagikan isinya, dan simpan cadangannya: jika kunci diganti, semua pengguna harus mengunduh ulang file `media-manager.sources`.
 
 ## Fitur
 

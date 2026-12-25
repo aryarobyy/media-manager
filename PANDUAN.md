@@ -6,15 +6,27 @@ Pasang sekali, lalu buka dari menu aplikasi seperti app biasa. Tidak perlu `carg
 
 ---
 
-## 1. Download
+## 1. Install lewat apt (disarankan)
 
-Ambil paket terbaru dari halaman **Releases** repo ini, simpan di folder `Downloads`, lalu gunakan nama paket yang tertera saat memasang.
+Buka Terminal (`Ctrl+Alt+T`), lalu jalankan dua perintah ini berurutan. Perintah pertama cukup sekali saja:
 
-## 2. Install
+```bash
+sudo wget -O /etc/apt/sources.list.d/media-manager.sources https://github.com/aryarobyy/media-manager/releases/latest/download/media-manager.sources
+```
 
-### Cara A: lewat terminal (paling pasti)
+```bash
+sudo apt update && sudo apt install media-manager
+```
 
-Buka Terminal (`Ctrl+Alt+T`), lalu:
+Setelah itu versi baru ikut terpasang saat kamu memperbarui sistem.
+
+## 2. Install dari file `.deb`
+
+Pakai cara ini kalau tidak mau menambah repo apt. Ambil paket terbaru dari halaman [Releases](https://github.com/aryarobyy/media-manager/releases) dan simpan di folder `Downloads`.
+
+### Cara A: lewat terminal
+
+Buka Terminal, lalu:
 
 ```bash
 cd ~/Downloads
@@ -141,7 +153,13 @@ Arahkan kursor ke timeline untuk melihat cuplikan. Saat kursor diam, pemutar mem
 
 ## 6. Update ke versi baru
 
-Download `.deb` versi baru, lalu jalankan perintah yang sama seperti saat install:
+Kalau dipasang lewat apt:
+
+```bash
+sudo apt update && sudo apt install media-manager
+```
+
+Kalau dipasang dari file, download `.deb` versi baru, lalu jalankan:
 
 ```bash
 sudo apt install ./media-manager_<versi>_amd64.deb
@@ -153,6 +171,12 @@ Album, tag, rating, favorit, dan posisi video tetap tersimpan.
 
 ```bash
 sudo apt remove media-manager
+```
+
+Kalau dipasang lewat apt, hapus juga repo-nya:
+
+```bash
+sudo rm /etc/apt/sources.list.d/media-manager.sources
 ```
 
 Data pribadi (album, tag, rating, posisi video, cache thumbnail) tidak ikut terhapus. Kalau mau dihapus juga:

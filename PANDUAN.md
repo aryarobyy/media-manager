@@ -54,7 +54,9 @@ Supaya selalu ada di dock: klik kanan icon saat app terbuka, pilih **Pin to Dash
 
 ## 4. Pertama kali dibuka
 
-App langsung menampilkan folder **Pictures** dan **Videos** kamu.
+App akan bertanya apakah Media Manager boleh menjadi app utama untuk foto dan video. Pilih **Jadikan Utama** supaya foto dan video yang kamu klik di file manager langsung terbuka di sini, atau **Tidak** untuk membiarkan pengaturan sekarang. Pertanyaan ini muncul sekali saja. Kalau berubah pikiran, buka menu **☰** lalu pilih **Jadikan app utama**. Untuk kembali ke app lain, ubah di bagian aplikasi default pada pengaturan sistem.
+
+Setelah itu app menampilkan folder **Pictures** dan **Videos** kamu.
 
 Untuk menambah folder lain (misalnya hardisk eksternal):
 1. Klik menu **☰** di kanan atas, pilih **Pengaturan folder**.
@@ -70,6 +72,7 @@ Folder yang ditambahkan muncul di sidebar bagian **Folder**.
 |---|---|
 | Preview video | Arahkan kursor ke tile video, video langsung main tanpa suara |
 | Buka video / foto | Dobel-klik tile |
+| Buka dengan app lain | Klik kanan tile, pilih **Buka dengan app lain…** |
 | Rename, pindah, hapus, album, tag | Klik kanan tile |
 | Cari file | `Ctrl+F`, lalu ketik nama file, nama folder, atau tag |
 | Filter foto / video | Dropdown **All / Photos / Videos** |
@@ -92,6 +95,15 @@ Sidebar **Collections**:
 - **Recently played**: video yang terakhir diputar. Arahkan kursor ke tile untuk melihat posisi terakhir, misalnya *Stopped at 12:34 / 1:30:00*. Dobel-klik untuk lanjut dari posisi itu.
 
 Sidebar **Timeline** mengelompokkan file per bulan. **Albums** dan **Tags** berisi kumpulan yang kamu buat sendiri.
+
+### Penampil foto
+
+| Tombol | Fungsi |
+|---|---|
+| `←` / `→` | Foto sebelumnya / berikutnya |
+| `Z` atau dobel-klik | Ganti antara pas di jendela dan ukuran asli |
+| `F` | Fullscreen |
+| `Esc` | Keluar fullscreen, atau tutup |
 
 ### Player video
 

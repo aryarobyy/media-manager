@@ -1,9 +1,11 @@
 mod activity;
 mod db;
+mod defaults;
 mod fsops;
 mod grid;
 mod mpv;
 mod ops;
+mod photo;
 mod player;
 mod scan;
 mod thumb;
@@ -15,6 +17,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{mpsc, Arc},
     time::Duration,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -134,15 +137,9 @@ impl Status {
 }
 
 fn main() {
-    let start = std::env::args_os().nth(1).map(PathBuf::from).map(|path| {
-        if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir().expect("current media folder").join(path)
-        }
-    });
     let app = adw::Application::builder()
         .application_id("id.local.MediaManager")
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
     app.connect_startup(|_| {
         gtk::Window::set_default_icon_name("id.local.MediaManager");
@@ -157,36 +154,85 @@ fn main() {
             );
         }
     });
-    let library = Rc::new(glib::WeakRef::<adw::ApplicationWindow>::new());
-    let playback = Rc::new(player::LibraryPlayer::default());
-    let opening = Rc::new(Cell::new(false));
-    app.connect_activate(move |app| {
-        if let Some(window) = library.upgrade() {
-            if let Some(active) = app.active_window().filter(|active| active.is_visible()) {
-                active.present();
-                return;
+    let launcher = Rc::new(Launcher::default());
+    app.connect_activate({
+        let launcher = launcher.clone();
+        move |app| launcher.request(app, Launch::Library)
+    });
+    app.connect_open(move |app, files, _| {
+        // Several selected files open as one: the viewers already walk through the folder.
+        match files.first().and_then(|file| file.path()) {
+            Some(path) => launcher.request(app, Launch::Path(path)),
+            None => launcher.request(app, Launch::Library),
+        }
+    });
+    // A file opened from outside never shows the library, so closing its viewer must end the app.
+    app.connect_window_removed(|app, _| {
+        let app = app.downgrade();
+        glib::idle_add_local_once(move || {
+            let windows = app.upgrade().map(|app| app.windows()).unwrap_or_default();
+            if windows.iter().all(|window| !window.is_visible()) {
+                windows.iter().for_each(|window| window.destroy());
             }
-            window.present();
-        } else if !opening.replace(true) {
-            let (start, app, library, playback, opening) = (
-                start.clone(), app.clone(), library.clone(), playback.clone(), opening.clone(),
-            );
+        });
+    });
+    app.run();
+}
+
+enum Launch {
+    Library,
+    Path(PathBuf),
+}
+
+#[derive(Default)]
+struct Launcher {
+    library: Rc<glib::WeakRef<adw::ApplicationWindow>>,
+    playback: Rc<player::LibraryPlayer>,
+    opening: Cell<bool>,
+    pending: RefCell<Vec<Launch>>,
+}
+
+impl Launcher {
+    fn request(self: &Rc<Self>, app: &adw::Application, launch: Launch) {
+        self.pending.borrow_mut().push(launch);
+        if self.library.upgrade().is_some() {
+            self.run_pending(app);
+        } else if !self.opening.replace(true) {
+            let (launcher, app) = (self.clone(), app.clone());
             let hold = app.hold();
             let _task = glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(open_library).await;
-                match result {
+                match gio::spawn_blocking(open_library).await {
                     Ok(Ok((db, reads, default))) => {
-                        build_ui(&app, start, default, &library, playback, db, reads);
+                        build_ui(&app, default, &launcher.library, launcher.playback.clone(), db, reads);
                     }
                     Ok(Err(error)) => eprintln!("Could not open the library: {error}"),
                     Err(_) => eprintln!("Could not open the library: worker failed"),
                 }
-                opening.set(false);
+                launcher.opening.set(false);
+                launcher.run_pending(&app);
                 drop(hold);
             });
         }
-    });
-    app.run_with_args(&[] as &[&str]);
+    }
+
+    fn run_pending(&self, app: &adw::Application) {
+        let pending = self.pending.take();
+        let Some(window) = self.library.upgrade() else { return };
+        for launch in pending {
+            match launch {
+                Launch::Library if !window.is_visible() => {
+                    window.present();
+                    let _ = gtk::prelude::WidgetExt::activate_action(&window, "win.first-run", None);
+                }
+                Launch::Library => app.active_window().filter(|active| active.is_visible())
+                    .unwrap_or_else(|| window.clone().upcast()).present(),
+                Launch::Path(path) => {
+                    let bytes = path.as_os_str().as_bytes().to_variant();
+                    let _ = gtk::prelude::WidgetExt::activate_action(&window, "win.open-path", Some(&bytes));
+                }
+            }
+        }
+    }
 }
 
 fn open_library() -> rusqlite::Result<(db::Db, db::Db, Option<PathBuf>)> {
@@ -213,7 +259,6 @@ fn open_library() -> rusqlite::Result<(db::Db, db::Db, Option<PathBuf>)> {
 
 fn build_ui(
     app: &adw::Application,
-    start: Option<PathBuf>,
     default: Option<PathBuf>,
     library: &Rc<glib::WeakRef<adw::ApplicationWindow>>,
     playback: Rc<player::LibraryPlayer>,
@@ -221,7 +266,7 @@ fn build_ui(
     reads: db::Db,
 ) {
     let db = Rc::new(db);
-    let source = start.clone().or(default).map_or(Source::Empty, Source::Folder);
+    let source = default.map_or(Source::Empty, Source::Folder);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -307,7 +352,7 @@ fn build_ui(
             )
         })
     };
-    let open_video: grid::VideoFn = {
+    let open_item: grid::OpenFn = {
         let (window, db, feedback) = (window.downgrade(), db.clone(), feedback.clone());
         let (activity, state) = (activity.clone(), state_slot.clone());
         let playback = playback.clone();
@@ -315,11 +360,16 @@ fn build_ui(
             if let Some(window) = window.upgrade() {
                 let recent = state.borrow().upgrade()
                     .is_some_and(|state| *state.source.borrow() == Source::Recent);
-                playback.open(&window, grid, db.clone(), feedback.clone(), &activity, path, recent);
+                if scan::kind_of(&path) == Some(scan::Kind::Video) {
+                    let paths = grid::paths_of(grid, scan::Kind::Video);
+                    playback.open(&window, grid, db.clone(), feedback.clone(), &activity, paths, path, recent);
+                } else {
+                    photo::open(&window, grid::paths_of(grid, scan::Kind::Image), path);
+                }
             }
         })
     };
-    let grid = grid::build(&window, on_menu.clone(), open_video, feedback.clone(), &activity);
+    let grid = grid::build(&window, on_menu.clone(), open_item, &activity);
     let cancel_hover = grid.cancel_hover.clone();
     window.connect_is_active_notify(move |window| {
         if !window.is_active() {
@@ -357,6 +407,7 @@ fn build_ui(
     let menu = gio::Menu::new();
     menu.append(Some("Buka URL Video"), Some("win.open-video-url"));
     menu.append(Some("Pengaturan folder"), Some("win.folder-settings"));
+    menu.append(Some("Jadikan app utama"), Some("win.make-default"));
     let header_menu = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .tooltip_text("Library menu")
@@ -409,7 +460,7 @@ fn build_ui(
     let (watch, events) = start_monitor_worker();
     let state = Rc::new(Library {
         reads: RefCell::new(Some(reads)), source: RefCell::new(source),
-        opened: RefCell::new(start), generation: Cell::new(0), render_generation: Cell::new(0),
+        opened: RefCell::new(None), generation: Cell::new(0), render_generation: Cell::new(0),
         scan_running: Cell::new(false), catalog_generation: Cell::new(0), catalog_valid: Cell::new(false),
         catalog: RefCell::new(None), loaded: RefCell::new(None), rows: RefCell::new(Vec::new()),
         watched: RefCell::new(Vec::new()), watch, pending_moves: RefCell::new(Vec::new()),
@@ -510,6 +561,7 @@ fn build_ui(
         let (window, grid_view) = (window.downgrade(), grid.view.downgrade());
         let cancel_hover = grid.cancel_hover.clone();
         let (db, activity, feedback) = (db.clone(), activity.clone(), state.feedback.clone());
+        let playback = playback.clone();
         open_url.connect_activate(move |_, _| {
             if let (Some(window), Some(grid_view)) = (window.upgrade(), grid_view.upgrade()) {
                 cancel_hover();
@@ -530,6 +582,86 @@ fn build_ui(
         });
     }
     window.add_action(&folder_settings);
+
+    let make_default = gio::SimpleAction::new("make-default", None);
+    {
+        let (window, feedback) = (window.downgrade(), state.feedback.clone());
+        make_default.connect_activate(move |_, _| {
+            if let Some(window) = window.upgrade() {
+                defaults::ask(&window, feedback.clone());
+            }
+        });
+    }
+    window.add_action(&make_default);
+
+    let first_run = gio::SimpleAction::new("first-run", None);
+    {
+        let (window, db, feedback) = (window.downgrade(), db.clone(), state.feedback.clone());
+        first_run.connect_activate(move |_, _| {
+            let (window, db, feedback) = (window.clone(), db.clone(), feedback.clone());
+            let _task = glib::spawn_future_local(async move {
+                if !defaults::should_ask().await {
+                    return;
+                }
+                let Some(window) = window.upgrade() else { return };
+                match db.first_prompt("default-app") {
+                    Ok(true) => defaults::ask(&window, feedback),
+                    Ok(false) => {}
+                    Err(error) => eprintln!("Could not remember the first-run question: {error}"),
+                }
+            });
+        });
+    }
+    window.add_action(&first_run);
+
+    // A file or folder handed over by the desktop or the command line.
+    let open_path = gio::SimpleAction::new("open-path", Some(&<Vec<u8>>::static_variant_type()));
+    {
+        let (state, window, grid_view) = (Rc::downgrade(&state), window.downgrade(), grid.view.downgrade());
+        let (db, activity) = (db.clone(), activity.clone());
+        open_path.connect_activate(move |_, bytes| {
+            let Some(path) = bytes.and_then(|bytes| bytes.get::<Vec<u8>>()) else { return };
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(&path));
+            let (state, window, grid_view) = (state.clone(), window.clone(), grid_view.clone());
+            let (playback, db, activity) = (playback.clone(), db.clone(), activity.clone());
+            let _task = glib::spawn_future_local(async move {
+                let target = path.clone();
+                let found = gio::spawn_blocking(move || {
+                    if target.is_dir() {
+                        return (true, None);
+                    }
+                    let kind = target.is_file().then(|| scan::opened_kind(&target)).flatten();
+                    (false, kind.map(|kind| {
+                        let siblings = target.parent().map(|folder| scan::scan(folder, false)).unwrap_or_default();
+                        let paths = siblings.media.into_iter().filter(|media| media.kind == kind);
+                        (kind, paths.map(|media| media.path).collect::<Vec<_>>())
+                    }))
+                }).await;
+                let (Some(state), Some(window), Some(grid_view)) =
+                    (state.upgrade(), window.upgrade(), grid_view.upgrade()) else { return };
+                match found {
+                    Ok((_, Some((scan::Kind::Video, paths)))) => {
+                        let feedback = state.feedback.clone();
+                        playback.open(&window, &grid_view, db, feedback, &activity, paths, path, false);
+                    }
+                    Ok((_, Some((scan::Kind::Image, paths)))) => photo::open(&window, paths, path),
+                    Ok((true, None)) => {
+                        *state.opened.borrow_mut() = Some(path.clone());
+                        *state.source.borrow_mut() = Source::Folder(path);
+                        if window.is_visible() {
+                            state.refresh();
+                        }
+                        window.present();
+                    }
+                    _ => {
+                        window.present();
+                        (state.feedback)("Could not open this item");
+                    }
+                }
+            });
+        });
+    }
+    window.add_action(&open_path);
 
     {
         let (open, dropdown) = (open.downgrade(), dropdown.downgrade());
@@ -562,8 +694,13 @@ fn build_ui(
             glib::ControlFlow::Continue
         });
     }
-    state.refresh();
-    window.present();
+    // Skip loading the library while it stays hidden behind a file opened from outside.
+    let loaded = Cell::new(false);
+    window.connect_map(move |_| {
+        if !loaded.replace(true) {
+            state.refresh();
+        }
+    });
 }
 
 fn icon_button(icon: &str, label: &str) -> gtk::Button {

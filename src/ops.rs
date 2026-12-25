@@ -11,7 +11,7 @@ use std::{
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use crate::{activity::{Activity, Controls}, db::{Db, FileStamp, PathSnapshot}, fsops, scan};
+use crate::{activity::{Activity, Controls}, db::{Db, FileStamp, PathSnapshot}, fsops};
 
 pub type Feedback = Rc<dyn Fn(&str)>;
 pub type ShowToast = Rc<dyn Fn(adw::Toast)>;
@@ -78,14 +78,15 @@ pub fn show_menu(
         toasts,
         busy: state.busy.clone(),
     };
-    if scan::kind_of(&menu.path) == Some(scan::Kind::Video) {
+    {
         let menu = menu.clone();
         let weak = popover.downgrade();
-        append_button(&content, "Buka dengan aplikasi sistem", move || {
-            if let Some(popover) = weak.upgrade() {
+        append_button(&content, "Buka dengan app lain…", move || {
+            let window = weak.upgrade().and_then(|popover| {
                 popover.popdown();
-            }
-            open_with_system(&menu.path, &menu.feedback);
+                host_window(&popover)
+            });
+            open_with(window.as_ref(), &menu.path, &menu.feedback);
         });
     }
     let actions: [(&str, fn(&Menu, &gtk::Popover)); 5] = [
@@ -563,22 +564,17 @@ fn trash_entries(path: &Path) -> Result<HashSet<TrashEntry>, glib::Error> {
     Ok(matching)
 }
 
-pub fn open_with_system(path: &Path, feedback: &Feedback) {
-    let (path, feedback) = (path.to_owned(), feedback.clone());
-    let target = path.clone();
-    let _task = glib::spawn_future_local(async move {
-        let result = gio::spawn_blocking(move || {
-            // GIO resolves the desktop's default application because std has no equivalent.
-            let uri = gio::File::for_path(target).uri();
-            gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
-        }).await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                eprintln!("Could not open {}: {error}", path.display());
+/// Always show the chooser: the default app may be this one.
+fn open_with(window: Option<&gtk::Window>, path: &Path, feedback: &Feedback) {
+    let feedback = feedback.clone();
+    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
+    launcher.set_always_ask(true);
+    launcher.launch(window, gio::Cancellable::NONE, move |result| {
+        if let Err(error) = result {
+            if !error.matches(gtk::DialogError::Dismissed) && !error.matches(gtk::DialogError::Cancelled) {
+                eprintln!("Could not open this item: {error}");
                 feedback("Could not open this item");
             }
-            Err(_) => feedback("Could not open this item"),
         }
     });
 }

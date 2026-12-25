@@ -55,6 +55,7 @@ Aplikasi manajemen foto & video native Linux (Rust + GTK4 + libadwaita).
 - Grid thumbnail foto & video dari folder (rekursif), zoom ukuran tile
 - Hover di thumbnail video → preview autoplay tanpa suara
 - Filter Semua / Foto / Video
+- Penampil foto bawaan, dan bisa dijadikan app utama untuk foto dan video
 - Album dan tag (SQLite)
 - Favorit dan rating 1–5 bintang dari thumbnail, menu item, atau player. Gunakan H untuk favorit dan 0 untuk menghapus rating. Sidebar menampilkan Favorit dan item dengan rating minimal 4 bintang.
 - Riwayat 200 video terakhir dengan indikator progres, posisi berhenti, dan status sudah ditonton. Buka video dari riwayat untuk melanjutkan pemutaran.

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gtk::glib;
+use gtk::{gio, glib};
 
 use crate::db::FileStamp;
 
@@ -53,6 +53,19 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
         "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" => Some(Kind::Video),
         _ => None,
     }
+}
+
+/// Like `kind_of`, but also accepts less common suffixes the desktop maps to a media type.
+pub fn opened_kind(path: &Path) -> Option<Kind> {
+    kind_of(path).or_else(|| {
+        let (content_type, _) = gio::content_type_guess(Some(path), &[]);
+        let mime = gio::content_type_get_mime_type(&content_type)?;
+        match mime.split_once('/')?.0 {
+            "image" => Some(Kind::Image),
+            "video" => Some(Kind::Video),
+            _ => None,
+        }
+    })
 }
 
 /// Media files in dir (recursive if asked), hidden files skipped, sorted by path.

@@ -11,7 +11,8 @@ use gtk::{gdk, glib, prelude::*};
 use crate::{activity::{self, Activity, Controls}, db::RecentPlay, scan, thumb};
 
 pub type MenuFn = Rc<dyn Fn(&gtk::Widget, PathBuf) -> Option<gtk::Popover>>;
-pub type VideoFn = Rc<dyn Fn(&gtk::GridView, PathBuf)>;
+/// Opens a photo or video that was activated in the grid.
+pub type OpenFn = Rc<dyn Fn(&gtk::GridView, PathBuf)>;
 
 pub struct Grid {
     pub scrolled: gtk::ScrolledWindow,
@@ -555,9 +556,19 @@ fn in_active_window(widget: &impl IsA<gtk::Widget>) -> bool {
     widget.root().and_downcast::<gtk::Window>().is_some_and(|window| window.is_active())
 }
 
+/// Paths of one kind in the order the grid shows them.
+pub fn paths_of(view: &gtk::GridView, kind: scan::Kind) -> Vec<PathBuf> {
+    view.model().into_iter().flat_map(|model| {
+        (0..model.n_items()).filter_map(move |index| {
+            let item = model.item(index).and_downcast::<gtk::StringObject>()?;
+            let path = PathBuf::from(item.string().as_str());
+            (scan::kind_of(&path) == Some(kind)).then_some(path)
+        })
+    }).collect()
+}
+
 pub fn build(
-    window: &adw::ApplicationWindow, on_menu: MenuFn, open_video: VideoFn,
-    feedback: crate::ops::Feedback, activity: &Rc<Activity>,
+    window: &adw::ApplicationWindow, on_menu: MenuFn, open: OpenFn, activity: &Rc<Activity>,
 ) -> Grid {
     let model = gtk::StringList::new(&[]);
     let selection = gtk::SingleSelection::new(Some(model.clone()));
@@ -760,12 +771,8 @@ pub fn build(
         view.connect_activate(move |view, position| {
             if let Some(path) = model.upgrade().and_then(|model| model.string(position)) {
                 let path = PathBuf::from(path.as_str());
-                if scan::kind_of(&path) == Some(scan::Kind::Video) {
-                    cancel_hover();
-                    open_video(view, path);
-                } else {
-                    crate::ops::open_with_system(&path, &feedback);
-                }
+                cancel_hover();
+                open(view, path);
             }
         });
     }

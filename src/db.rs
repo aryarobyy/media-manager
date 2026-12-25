@@ -162,9 +162,15 @@ impl Db {
              CREATE TABLE IF NOT EXISTS library_settings (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  default_path BLOB
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS prompts_shown (name TEXT PRIMARY KEY NOT NULL);",
         )?;
         Ok(Db(connection))
+    }
+
+    /// True the first time it is called for `name`, false ever after.
+    pub fn first_prompt(&self, name: &str) -> Result<bool> {
+        Ok(self.0.execute("INSERT OR IGNORE INTO prompts_shown (name) VALUES (?1)", [name])? != 0)
     }
 
     pub fn folders_initialized(&self) -> Result<bool> {
@@ -638,6 +644,14 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_are_shown_once() -> Result<()> {
+        let db = Db::open(Path::new(":memory:"))?;
+        assert!(db.first_prompt("default-app")?);
+        assert!(!db.first_prompt("default-app")?);
+        Ok(())
+    }
 
     #[test]
     fn remembers_folder_options_and_does_not_reseed_after_removal() -> Result<()> {

@@ -20,7 +20,6 @@ use crate::{
     db::{Db, FileStamp, RecentPlay},
     mpv::{self, cstr, EndReason, Event, Mpv, Property},
     ops::Feedback,
-    scan::{kind_of, Kind},
 };
 
 const RESUME_TIMEOUT: Duration = Duration::from_secs(3);
@@ -257,11 +256,12 @@ impl LibraryPlayer {
         db: Rc<Db>,
         feedback: Feedback,
         activity: &Rc<Activity>,
+        paths: Vec<PathBuf>,
         path: PathBuf,
         recent: bool,
     ) {
         self.show(parent, grid, db, feedback, activity, |player| {
-            player.open_from_grid(grid, path, recent);
+            player.open_paths(paths, path, recent);
         });
     }
 
@@ -309,13 +309,16 @@ impl LibraryPlayer {
         };
         let window = adw::Window::builder()
             .application(&app)
-            .transient_for(parent)
-            .destroy_with_parent(true)
             .default_width(900)
             .default_height(560)
             .width_request(360)
             .height_request(240)
             .build();
+        // The library stays hidden when a file was opened from outside the app.
+        if parent.is_visible() {
+            window.set_transient_for(Some(parent));
+            window.set_destroy_with_parent(true);
+        }
         let player = Player::new(&window, db, feedback, activity);
         let weak_grid = grid.downgrade();
         window.connect_close_request({
@@ -1412,15 +1415,8 @@ impl Player {
         drop(self.engine.borrow_mut().take());
     }
 
-    fn open_from_grid(&self, grid: &gtk::GridView, path: PathBuf, recent: bool) {
+    fn open_paths(&self, mut paths: Vec<PathBuf>, path: PathBuf, recent: bool) {
         self.recent_playlist.set(recent);
-        let mut paths: Vec<_> = grid.model().into_iter().flat_map(|model| {
-            (0..model.n_items()).filter_map(move |index| {
-                let item = model.item(index).and_downcast::<gtk::StringObject>()?;
-                let path = PathBuf::from(item.string().as_str());
-                (kind_of(&path) == Some(Kind::Video)).then_some(path)
-            })
-        }).collect();
         if !paths.contains(&path) {
             paths.push(path.clone());
         }

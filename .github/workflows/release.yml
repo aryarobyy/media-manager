@@ -17,12 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check the apt signing key is configured
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
-        run: test -n "$APT_SIGNING_KEY" || { echo "Add the APT_SIGNING_KEY repository secret first"; exit 1; }
-
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -55,10 +49,19 @@ jobs:
         env:
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download
-        run: sh packaging/build-apt-index.sh
+        run: |
+          if [ -n "$APT_SIGNING_KEY" ]; then
+            sh packaging/build-apt-index.sh
+          else
+            echo "::warning::APT_SIGNING_KEY is not set: publishing the .deb without the apt index"
+            mkdir -p target/apt && cp target/deb/*.deb target/apt/
+          fi
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" target/apt/* --title "$GITHUB_REF_NAME" --generate-notes
+        # A re-run (for example after adding the key) replaces the files of the existing release.
+        run: |
+          gh release create "$GITHUB_REF_NAME" target/apt/* --title "$GITHUB_REF_NAME" --generate-notes ||
+            gh release upload "$GITHUB_REF_NAME" target/apt/* --clobber

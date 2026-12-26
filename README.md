@@ -48,6 +48,8 @@ gpg --armor --export-secret-keys "Media Manager apt"
 
 Simpan seluruh keluaran perintah kedua sebagai secret `APT_SIGNING_KEY` di **Settings → Secrets and variables → Actions**. Jangan commit atau bagikan isinya, dan simpan cadangannya: jika kunci diganti, semua pengguna harus mengunduh ulang file `media-manager.sources`.
 
+Tanpa secret itu, rilis hanya berisi file `.deb` dan instalasi lewat apt belum bisa dipakai. Setelah secret dipasang, buka **Actions**, pilih workflow rilis versi terakhir, lalu **Re-run all jobs**.
+
 ## Fitur
 
 Aplikasi manajemen foto & video native Linux (Rust + GTK4 + libadwaita).

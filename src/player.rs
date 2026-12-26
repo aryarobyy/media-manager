@@ -500,6 +500,7 @@ struct Player {
     header_visible: Cell<bool>,
     context_menu: gtk::PopoverMenu,
     status: gtk::Label,
+    content: gtk::Box,
     revealer: gtk::Revealer,
     panel: gtk::Box,
     seek: gtk::Scale,
@@ -682,7 +683,7 @@ impl Player {
             volume_drag: Cell::new(false),
             last_interaction: Cell::new(Instant::now()),
             header_visible: Cell::new(true), context_menu,
-            area, header, status, revealer, panel, seek, time, play, previous, next,
+            area, header, status, content, revealer, panel, seek, time, play, previous, next,
             playlist_toggle, playlist_panel, playlist_view: playlist_view.clone(),
             playlist_selection, playlist_names, mute, volume, speed, fullscreen, item_controls,
         });
@@ -695,12 +696,12 @@ impl Player {
                 }
             }
         });
-        player.connect(window, &surface);
+        player.connect(window);
         player.sync_controls();
         player
     }
 
-    fn connect(self: &Rc<Self>, window: &adw::Window, surface: &gtk::Overlay) {
+    fn connect(self: &Rc<Self>, window: &adw::Window) {
         let weak = Rc::downgrade(self);
         self.area.connect_realize(move |_| {
             if let Some(player) = weak.upgrade() {
@@ -817,12 +818,17 @@ impl Player {
 
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
-        motion.connect_motion(move |_, _, _| {
+        let last = Cell::new((f64::NAN, f64::NAN));
+        motion.connect_motion(move |_, x, y| {
+            // Layout changes under a still pointer can also report motion.
+            if last.replace((x, y)) == (x, y) {
+                return;
+            }
             if let Some(player) = weak.upgrade() {
                 player.reveal();
             }
         });
-        surface.add_controller(motion);
+        self.content.add_controller(motion);
 
         let video_click = gtk::GestureClick::new();
         video_click.set_button(0);
@@ -1845,15 +1851,21 @@ impl Player {
             }
         }
         let Some(window) = self.window.upgrade() else { return };
-        let controls_focused = gtk::prelude::GtkWindowExt::focus(&window)
-            .is_some_and(|focus| focus.is_ancestor(&self.panel));
         let state = self.state.borrow();
         let playing = !state.paused && state.media.as_ref().is_some_and(|m| m.ready && !m.ended);
-        self.revealer.set_reveal_child(!window.is_fullscreen() || !playing || controls_focused
-            || self.scrub.get().is_some() || self.volume_drag.get() || self.preview.is_visible()
+        let visible = !playing
+            || self.scrub.get().is_some() || self.volume_drag.get()
             || self.context_menu.is_visible()
             || self.speed.popover().is_some_and(|popover| popover.is_visible())
-            || self.last_interaction.get().elapsed() < OVERLAY_TIMEOUT);
+            || self.last_interaction.get().elapsed() < OVERLAY_TIMEOUT;
+        if !visible && self.revealer.reveals_child() {
+            self.preview.dismiss();
+            // Don't leave the focus on a hidden button, where Space would press it.
+            if gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&self.panel)) {
+                self.area.grab_focus();
+            }
+        }
+        self.show_controls(visible);
         drop(state);
         self.sync_controls();
     }
@@ -2161,7 +2173,23 @@ impl Player {
 
     fn reveal(&self) {
         self.last_interaction.set(Instant::now());
-        self.revealer.set_reveal_child(true);
+        self.show_controls(true);
+    }
+
+    /// The pointer hides and returns together with the controls.
+    fn show_controls(&self, visible: bool) {
+        if self.revealer.reveals_child() != visible {
+            self.revealer.set_reveal_child(visible);
+            let cursor = if visible { None } else { gdk::Cursor::from_name("none", None) };
+            self.content.set_cursor(cursor.as_ref());
+            // GTK loses track of a pointer that stays still while the menu closes,
+            // so also set it on the window. Fullscreen only: the header keeps its pointer.
+            if let Some(window) = self.window.upgrade() {
+                if let Some(surface) = window.surface() {
+                    surface.set_cursor(cursor.as_ref().filter(|_| window.is_fullscreen()));
+                }
+            }
+        }
     }
 
     fn set_title(&self, title: &str) {

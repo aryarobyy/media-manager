@@ -111,6 +111,8 @@ Untuk streaming, pilih **Buka URL Video** dari menu **☰** atau tekan `Ctrl+Shi
 
 Tombol dan mouse mengikuti bawaan [Haruna](https://haruna.kde.org), kecuali `Backspace`: di sini untuk play / pause, di Haruna untuk kembali ke 1×.
 
+Saat video diputar, bar kontrol dan kursor hilang setelah 2 detik tanpa gerakan. Geser mouse untuk memunculkannya lagi. Saat video di-pause, keduanya tetap tampil.
+
 | Tombol atau gestur | Fungsi |
 |---|---|
 | `Ctrl+O` | Buka file video |
